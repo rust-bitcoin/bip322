@@ -745,9 +745,9 @@ fn sigops_cost_limit_boundary_and_weighting() {
     Verification::Invalid(Error::ToSignInvalid)
   ));
 
-  // Accurate OP_16 OP_CHECKMULTISIG counts 16 (not 20):
-  // 5 * 15_920 + (16 + 4 * 20) * 4 + 1 (P2WPKH) = 79_985 <= 80_000, allowed.
-  let p2sh_accurate = unexecuted_sigops_script(4, true, 0);
+  // Accurate OP_16 OP_CHECKMULTISIG counts exactly 16 (not 20 and not 1):
+  // 5 * 15_920 + (16 + 4 * 20 + 4) * 4 = 80_000 (allowed with P2TR, rejected with P2WPKH +1).
+  let p2sh_accurate = unexecuted_sigops_script(4, true, 4);
   let accurate_inputs = vec![
     p2sh_max.clone(),
     p2sh_max.clone(),
@@ -757,8 +757,12 @@ fn sigops_cost_limit_boundary_and_weighting() {
     p2sh_accurate,
   ];
   assert!(matches!(
-    verify_pof_scripts(SEGWIT_ADDRESS, WIF_PRIVATE_KEY, &accurate_inputs, None),
+    verify_pof_scripts(TAPROOT_ADDRESS, WIF_PRIVATE_KEY, &accurate_inputs, None),
     Verification::Inconclusive
+  ));
+  assert!(matches!(
+    verify_pof_scripts(SEGWIT_ADDRESS, WIF_PRIVATE_KEY, &accurate_inputs, None),
+    Verification::Invalid(Error::ToSignInvalid)
   ));
 
   // Witness v0 P2WSH sigops have weight 1 (not 4):
