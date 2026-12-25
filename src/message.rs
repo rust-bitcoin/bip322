@@ -13,7 +13,7 @@ pub const POF_SIGNATURE_PREFIX: &str = "pof";
 
 /// Timelock fields for signatures in the full format, including proofs of
 /// funds.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LockParams {
   /// `nLockTime` of the `to_sign` transaction — the time T at which the proof
   /// is valid.
