@@ -137,8 +137,6 @@ fn interpreter_p2wsh_unsatisfied_rejected() {
 
 #[test]
 fn interpreter_p2wsh_hashlock_is_inconclusive() {
-  use bitcoin::hashes::sha256;
-
   let preimage = [7u8; 32];
 
   let witness_script = ScriptBuf::builder()

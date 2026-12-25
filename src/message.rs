@@ -43,13 +43,12 @@ impl LockParams {
 
 /// Create the tagged message hash.
 pub fn tagged_hash(tag: &str, message: impl AsRef<[u8]>) -> [u8; 32] {
-  let tag_hash = Sha256::new().chain_update(tag).finalize();
-  Sha256::new()
-    .chain_update(tag_hash)
-    .chain_update(tag_hash)
-    .chain_update(message)
-    .finalize()
-    .into()
+  let tag_hash = sha256::Hash::hash(tag.as_bytes());
+  let mut engine = sha256::Hash::engine();
+  engine.input(tag_hash.as_byte_array());
+  engine.input(tag_hash.as_byte_array());
+  engine.input(message.as_ref());
+  sha256::Hash::from_engine(engine).to_byte_array()
 }
 
 /// Create the `to_spend` transaction.
