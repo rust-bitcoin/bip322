@@ -80,7 +80,7 @@ fn adding_aux_randomness_roundtrips() {
   let address = Address::from_str(TAPROOT_ADDRESS).unwrap().assume_checked();
   let message = "Hello World with aux randomness";
   let to_spend = create_to_spend(&address, message);
-  let to_sign = create_to_sign(&to_spend, None, LockParams::default());
+  let to_sign = create_to_sign(&to_spend, None, LockParams::default()).unwrap();
   let private_key = PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap();
 
   let mut aux_rand = [0u8; 32];
@@ -294,13 +294,17 @@ fn sign_p2wsh_rejects_missing_witness_script() {
 fn public_signing_helpers_reject_out_of_range_inputs() {
   let address = Address::from_str(SEGWIT_ADDRESS).unwrap().assume_checked();
   let to_spend = create_to_spend(&address, "foo");
-  let mut psbt = create_to_sign(&to_spend, None, LockParams::default());
+  let mut psbt = create_to_sign(&to_spend, None, LockParams::default()).unwrap();
   let private_key = PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap();
   let private_keys = [private_key];
   let script = ScriptBuf::from_hex(P2WSH_2OF2_WITNESS_SCRIPT).unwrap();
 
   assert!(matches!(
-    create_message_signature_p2wpkh(&psbt, &private_key, &to_spend.output[0], 1, false),
+    create_message_signature_p2wpkh(&psbt, &private_key, &to_spend.output[0], 1),
+    Err(Error::ToSignInvalid)
+  ));
+  assert!(matches!(
+    create_message_signature_p2sh_p2wpkh(&mut psbt, &private_key, &to_spend.output[0], 1),
     Err(Error::ToSignInvalid)
   ));
   assert!(matches!(
@@ -316,13 +320,291 @@ fn public_signing_helpers_reject_out_of_range_inputs() {
     Err(Error::ToSignInvalid)
   ));
   assert!(matches!(
-    create_message_signature_p2sh_multisig(&mut psbt, &private_keys, &script, 1),
+    create_message_signature_p2sh_p2wsh(&mut psbt, &private_keys, &script, &to_spend.output[0], 1),
+    Err(Error::ToSignInvalid)
+  ));
+  assert!(matches!(
+    create_message_signature_p2sh_multisig(
+      &mut psbt,
+      &private_keys,
+      &script,
+      &to_spend.output[0],
+      1
+    ),
     Err(Error::ToSignInvalid)
   ));
   assert!(matches!(
     create_message_signature_p2pkh(&mut psbt, &private_key, &to_spend.output[0], 1),
     Err(Error::ToSignInvalid)
   ));
+
+  // Mismatched psbt.inputs vs unsigned_tx.input length at index 0.
+  psbt.inputs.clear();
+  assert!(matches!(
+    create_message_signature_p2sh_p2wpkh(&mut psbt, &private_key, &to_spend.output[0], 0),
+    Err(Error::ToSignInvalid)
+  ));
+  assert!(matches!(
+    create_message_signature_taproot(&psbt, &private_key, &to_spend.output, 0, None),
+    Err(Error::ToSignInvalid)
+  ));
+  assert!(matches!(
+    create_message_signature_p2sh_p2wsh(&mut psbt, &private_keys, &script, &to_spend.output[0], 0),
+    Err(Error::ToSignInvalid)
+  ));
+  assert!(matches!(
+    create_message_signature_p2sh_multisig(
+      &mut psbt,
+      &private_keys,
+      &script,
+      &to_spend.output[0],
+      0
+    ),
+    Err(Error::ToSignInvalid)
+  ));
+  assert!(matches!(
+    create_message_signature_p2pkh(&mut psbt, &private_key, &to_spend.output[0], 0),
+    Err(Error::ToSignInvalid)
+  ));
+}
+
+#[test]
+fn create_to_sign_rejects_invalid_to_spend() {
+  type Mutation = fn(&mut Transaction);
+
+  let address = Address::from_str(SEGWIT_ADDRESS).unwrap().assume_checked();
+  let valid = create_to_spend(&address, "foo");
+
+  let cases: &[(&str, Mutation)] = &[
+    ("empty outputs", |tx| tx.output.clear()),
+    ("multiple outputs", |tx| {
+      tx.output.push(tx.output[0].clone());
+    }),
+    ("non-zero output value", |tx| {
+      tx.output[0].value = Amount::from_sat(1);
+    }),
+    ("wrong version", |tx| tx.version = Version(2)),
+    ("non-zero lock time", |tx| {
+      tx.lock_time = LockTime::from_height(1).unwrap();
+    }),
+    ("empty inputs", |tx| tx.input.clear()),
+    ("multiple inputs", |tx| {
+      tx.input.push(tx.input[0].clone());
+    }),
+    ("non-null previous output", |tx| {
+      tx.input[0].previous_output.vout = 0;
+    }),
+    ("non-zero sequence", |tx| {
+      tx.input[0].sequence = Sequence(1);
+    }),
+    ("non-empty witness", |tx| {
+      tx.input[0].witness.push([1]);
+    }),
+    ("empty script_sig", |tx| {
+      tx.input[0].script_sig = ScriptBuf::new();
+    }),
+    ("wrong script_sig prefix", |tx| {
+      let mut bytes = tx.input[0].script_sig.to_bytes();
+      bytes[0] = opcodes::all::OP_PUSHNUM_1.to_u8();
+      tx.input[0].script_sig = ScriptBuf::from_bytes(bytes);
+    }),
+    ("wrong script_sig push opcode", |tx| {
+      let mut bytes = tx.input[0].script_sig.to_bytes();
+      bytes[1] = opcodes::all::OP_PUSHBYTES_31.to_u8();
+      tx.input[0].script_sig = ScriptBuf::from_bytes(bytes);
+    }),
+  ];
+
+  for (name, mutate) in cases {
+    let mut invalid = valid.clone();
+    mutate(&mut invalid);
+    let result = create_to_sign(&invalid, None, LockParams::default());
+    assert!(
+      matches!(result, Err(Error::ToSpendInvalid)),
+      "{name}: got {result:?}"
+    );
+  }
+}
+
+#[test]
+fn p2wsh_helper_rejects_mismatched_prevout() {
+  let address = Address::from_str(P2WSH_2OF2_ADDRESS)
+    .unwrap()
+    .assume_checked();
+  let witness_script = ScriptBuf::from_hex(P2WSH_2OF2_WITNESS_SCRIPT).unwrap();
+  let to_spend = create_to_spend(&address, "foo");
+  let psbt = create_to_sign(&to_spend, None, LockParams::default()).unwrap();
+  let private_keys = [
+    PrivateKey::from_wif(P2WSH_2OF2_PRIVATE_KEY_1).unwrap(),
+    PrivateKey::from_wif(P2WSH_2OF2_PRIVATE_KEY_2).unwrap(),
+  ];
+  let p2wsh_script = ScriptBuf::new_p2wsh(&witness_script.wscript_hash());
+  let wrong_prevouts = [
+    TxOut {
+      value: Amount::ZERO,
+      script_pubkey: ScriptBuf::new_p2sh(&p2wsh_script.script_hash()),
+    },
+    TxOut {
+      value: Amount::ZERO,
+      script_pubkey: ScriptBuf::new_p2sh(&witness_script.script_hash()),
+    },
+  ];
+
+  for wrong_prevout in &wrong_prevouts {
+    assert!(matches!(
+      create_message_signature_p2wsh(&psbt, &private_keys, &witness_script, wrong_prevout, 0),
+      Err(Error::WitnessScriptMismatch)
+    ));
+  }
+}
+
+#[test]
+fn p2sh_p2wsh_helper_binds_prevout_and_sets_script_sig() {
+  let address = Address::from_str(P2SH_P2WSH_2OF2_ADDRESS)
+    .unwrap()
+    .assume_checked();
+  let witness_script = ScriptBuf::from_hex(P2SH_P2WSH_2OF2_WITNESS_SCRIPT).unwrap();
+  let to_spend = create_to_spend(&address, "foo");
+  let mut psbt = create_to_sign(&to_spend, None, LockParams::default()).unwrap();
+  let private_keys = [
+    PrivateKey::from_wif(P2SH_P2WSH_2OF2_PRIVATE_KEY_1).unwrap(),
+    PrivateKey::from_wif(P2SH_P2WSH_2OF2_PRIVATE_KEY_2).unwrap(),
+  ];
+  let wrong_prevouts = [
+    TxOut {
+      value: Amount::ZERO,
+      script_pubkey: ScriptBuf::new_p2wsh(&witness_script.wscript_hash()),
+    },
+    TxOut {
+      value: Amount::ZERO,
+      script_pubkey: ScriptBuf::new_p2sh(&witness_script.script_hash()),
+    },
+  ];
+
+  for wrong_prevout in &wrong_prevouts {
+    assert!(matches!(
+      create_message_signature_p2sh_p2wsh(
+        &mut psbt,
+        &private_keys,
+        &witness_script,
+        wrong_prevout,
+        0
+      ),
+      Err(Error::WitnessScriptMismatch)
+    ));
+    assert!(psbt.inputs[0].final_script_sig.is_none());
+  }
+
+  let witness = create_message_signature_p2sh_p2wsh(
+    &mut psbt,
+    &private_keys,
+    &witness_script,
+    &to_spend.output[0],
+    0,
+  )
+  .unwrap();
+  assert!(psbt.inputs[0].final_script_sig.is_some());
+  psbt.inputs[0].final_script_witness = Some(witness);
+  assert_valid(verify_full(&address, "foo", psbt.extract_tx().unwrap()));
+}
+
+#[test]
+fn p2sh_multisig_helper_binds_prevout_and_sets_script_sig() {
+  let address = Address::from_str(P2SH_MULTISIG_2OF2_ADDRESS)
+    .unwrap()
+    .assume_checked();
+  let redeem_script = ScriptBuf::from_hex(P2SH_MULTISIG_2OF2_REDEEM_SCRIPT).unwrap();
+  let to_spend = create_to_spend(&address, "foo");
+  let mut psbt = create_to_sign(&to_spend, None, LockParams::default()).unwrap();
+  let private_keys = [
+    PrivateKey::from_wif(P2SH_MULTISIG_2OF2_PRIVATE_KEY_1).unwrap(),
+    PrivateKey::from_wif(P2SH_MULTISIG_2OF2_PRIVATE_KEY_2).unwrap(),
+  ];
+  let p2wsh_script = ScriptBuf::new_p2wsh(&redeem_script.wscript_hash());
+  let wrong_prevouts = [
+    TxOut {
+      value: Amount::ZERO,
+      script_pubkey: ScriptBuf::new_p2sh(&p2wsh_script.script_hash()),
+    },
+    TxOut {
+      value: Amount::ZERO,
+      script_pubkey: p2wsh_script,
+    },
+  ];
+
+  for wrong_prevout in &wrong_prevouts {
+    assert!(matches!(
+      create_message_signature_p2sh_multisig(
+        &mut psbt,
+        &private_keys,
+        &redeem_script,
+        wrong_prevout,
+        0
+      ),
+      Err(Error::WitnessScriptMismatch)
+    ));
+    assert!(psbt.inputs[0].final_script_sig.is_none());
+  }
+
+  let witness = create_message_signature_p2sh_multisig(
+    &mut psbt,
+    &private_keys,
+    &redeem_script,
+    &to_spend.output[0],
+    0,
+  )
+  .unwrap();
+  assert!(witness.is_empty());
+  assert!(psbt.inputs[0].final_script_sig.is_some());
+  assert_valid(verify_full(&address, "foo", psbt.extract_tx().unwrap()));
+}
+
+#[test]
+fn p2wpkh_helper_rejects_mismatched_prevout() {
+  let address = Address::from_str(SEGWIT_ADDRESS).unwrap().assume_checked();
+  let private_key = PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap();
+  let to_spend = create_to_spend(&address, "foo");
+  let psbt = create_to_sign(&to_spend, None, LockParams::default()).unwrap();
+  let pub_key = private_key.public_key(&Secp256k1::new());
+  let nested_script =
+    ScriptBuf::new_p2sh(&ScriptBuf::new_p2wpkh(&pub_key.wpubkey_hash().unwrap()).script_hash());
+  let wrong_prevout = TxOut {
+    value: Amount::ZERO,
+    script_pubkey: nested_script,
+  };
+
+  assert!(matches!(
+    create_message_signature_p2wpkh(&psbt, &private_key, &wrong_prevout, 0),
+    Err(Error::PublicKeyMismatch)
+  ));
+}
+
+#[test]
+fn p2sh_p2wpkh_helper_binds_prevout_and_sets_script_sig() {
+  let address = Address::from_str(NESTED_SEGWIT_ADDRESS)
+    .unwrap()
+    .assume_checked();
+  let private_key = PrivateKey::from_wif(NESTED_SEGWIT_WIF_PRIVATE_KEY).unwrap();
+  let to_spend = create_to_spend(&address, "foo");
+  let mut psbt = create_to_sign(&to_spend, None, LockParams::default()).unwrap();
+  let pub_key = private_key.public_key(&Secp256k1::new());
+  let native_script = ScriptBuf::new_p2wpkh(&pub_key.wpubkey_hash().unwrap());
+  let wrong_prevout = TxOut {
+    value: Amount::ZERO,
+    script_pubkey: native_script,
+  };
+
+  assert!(matches!(
+    create_message_signature_p2sh_p2wpkh(&mut psbt, &private_key, &wrong_prevout, 0),
+    Err(Error::PublicKeyMismatch)
+  ));
+  assert!(psbt.inputs[0].final_script_sig.is_none());
+
+  let witness =
+    create_message_signature_p2sh_p2wpkh(&mut psbt, &private_key, &to_spend.output[0], 0).unwrap();
+  assert!(psbt.inputs[0].final_script_sig.is_some());
+  psbt.inputs[0].final_script_witness = Some(witness);
+  assert_valid(verify_full(&address, "foo", psbt.extract_tx().unwrap()));
 }
 
 #[test]

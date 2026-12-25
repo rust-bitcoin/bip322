@@ -136,6 +136,7 @@ pub fn verify_simple(
     Some(signature),
     LockParams::default(),
   )
+  .expect("to_spend from create_to_spend is valid")
   .extract_tx()
   .expect("extracting a freshly built transaction cannot fail");
 
