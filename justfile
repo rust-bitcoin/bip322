@@ -27,7 +27,7 @@ coverage:
   cargo llvm-cov
 
 mutants:
-  cargo mutants -f src/verify.rs -f 'src/verify/*.rs' -- --lib
+  cargo mutants -- --lib --all-features
 
 locks:
   #!/usr/bin/env bash

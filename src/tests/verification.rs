@@ -809,10 +809,21 @@ fn detection_requires_every_property() {
       .unwrap();
   assert!(detect_bip322_psbt(&psbt).is_none());
 
+  // mismatched PSBT input map cardinality (inputs only)
+  let mut psbt = build();
+  psbt.inputs.push(bitcoin::psbt::Input::default());
+  assert!(detect_bip322_psbt(&psbt).is_none());
+
+  // mismatched PSBT output map cardinality (outputs only)
+  let mut psbt = build();
+  psbt.outputs.push(bitcoin::psbt::Output::default());
+  assert!(detect_bip322_psbt(&psbt).is_none());
+
   // more than one output
   let mut psbt = build();
   let output = psbt.unsigned_tx.output[0].clone();
   psbt.unsigned_tx.output.push(output);
+  psbt.outputs.push(bitcoin::psbt::Output::default());
   assert!(detect_bip322_psbt(&psbt).is_none());
 
   // non-zero output value

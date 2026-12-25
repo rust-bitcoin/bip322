@@ -104,6 +104,113 @@ fn sign_psbt_rejects_script_layout_not_matching_challenge() {
     ),
     Err(Error::WitnessScriptMismatch)
   ));
+
+  // P2SH-P2WSH witness_script + matching redeem_script, but a different P2SH challenge.
+  let other_p2sh = Address::from_str(P2SH_MULTISIG_2OF2_ADDRESS)
+    .unwrap()
+    .assume_checked();
+  let witness_script = ScriptBuf::from_hex(P2WSH_2OF2_WITNESS_SCRIPT).unwrap();
+  let p2wsh = ScriptBuf::new_p2wsh(&witness_script.wscript_hash());
+  let mut psbt = create_bip322_psbt(&other_p2sh, "foo", None, &[], LockParams::default()).unwrap();
+  psbt.inputs[0].witness_script = Some(witness_script);
+  psbt.inputs[0].redeem_script = Some(p2wsh);
+  assert!(matches!(
+    sign_bip322_psbt_input(
+      &mut psbt.clone(),
+      &PrivateKey::from_wif(P2WSH_2OF2_PRIVATE_KEY_1).unwrap(),
+      0
+    ),
+    Err(Error::WitnessScriptMismatch)
+  ));
+  assert!(matches!(
+    finalize_bip322_psbt(psbt),
+    Err(Error::WitnessScriptMismatch)
+  ));
+}
+
+#[test]
+fn sign_psbt_p2sh_p2wpkh_checks_prepopulated_redeem_script() {
+  let address = Address::from_str(NESTED_SEGWIT_ADDRESS)
+    .unwrap()
+    .assume_checked();
+  let private_key = PrivateKey::from_wif(NESTED_SEGWIT_WIF_PRIVATE_KEY).unwrap();
+  let other_key = PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap();
+  let secp = Secp256k1::new();
+
+  let matching_redeem =
+    ScriptBuf::new_p2wpkh(&private_key.public_key(&secp).wpubkey_hash().unwrap());
+  let wrong_redeem = ScriptBuf::new_p2wpkh(&other_key.public_key(&secp).wpubkey_hash().unwrap());
+
+  let mut psbt = create_bip322_psbt(&address, "foo", None, &[], LockParams::default()).unwrap();
+  psbt.inputs[0].redeem_script = Some(matching_redeem);
+  assert!(sign_bip322_psbt_input(&mut psbt, &private_key, 0).is_ok());
+
+  let mut bad = create_bip322_psbt(&address, "foo", None, &[], LockParams::default()).unwrap();
+  bad.inputs[0].redeem_script = Some(wrong_redeem);
+  assert!(matches!(
+    sign_bip322_psbt_input(&mut bad, &private_key, 0),
+    Err(Error::PublicKeyMismatch)
+  ));
+}
+
+#[test]
+fn validate_weight_enforces_exact_block_weight_boundary() {
+  let (_, base_tx) = full_p2wpkh_to_sign();
+  let extra_wu = (bitcoin::Weight::MAX_BLOCK - base_tx.weight()).to_wu() as usize;
+
+  let mut exact = base_tx.clone();
+  exact.input[0].witness.push(vec![0; extra_wu - 5]);
+  assert_eq!(exact.weight(), bitcoin::Weight::MAX_BLOCK);
+  assert!(validate_weight(&exact).is_ok());
+
+  let mut over = base_tx;
+  over.input[0].witness.push(vec![0; extra_wu - 4]);
+  assert_eq!(
+    over.weight(),
+    bitcoin::Weight::MAX_BLOCK + bitcoin::Weight::from_wu(1)
+  );
+  assert!(matches!(validate_weight(&over), Err(Error::ToSignInvalid)));
+}
+
+#[test]
+fn parse_multisig_enforces_instruction_count_and_threshold() {
+  let secp = Secp256k1::new();
+  let key = PrivateKey::from_wif(WIF_PRIVATE_KEY)
+    .unwrap()
+    .public_key(&secp);
+
+  // Minimum valid multisig: 1-of-1 (exactly 4 instructions).
+  let one_of_one = ScriptBuf::builder()
+    .push_opcode(opcodes::all::OP_PUSHNUM_1)
+    .push_key(&key)
+    .push_opcode(opcodes::all::OP_PUSHNUM_1)
+    .push_opcode(opcodes::all::OP_CHECKMULTISIG)
+    .into_script();
+  let (required, keys) = parse_multisig(&one_of_one).unwrap();
+  assert_eq!((required, keys.len()), (1, 1));
+
+  // Fewer than 4 instructions (3 instructions) is rejected.
+  let too_short = ScriptBuf::builder()
+    .push_opcode(opcodes::all::OP_PUSHNUM_1)
+    .push_opcode(opcodes::all::OP_PUSHNUM_1)
+    .push_opcode(opcodes::all::OP_CHECKMULTISIG)
+    .into_script();
+  assert!(matches!(
+    parse_multisig(&too_short),
+    Err(Error::InvalidWitness)
+  ));
+
+  // Threshold exceeding total keys (2-of-1) is rejected.
+  let threshold_too_high = ScriptBuf::builder()
+    .push_opcode(opcodes::all::OP_PUSHNUM_2)
+    .push_key(&key)
+    .push_opcode(opcodes::all::OP_PUSHNUM_1)
+    .push_opcode(opcodes::all::OP_CHECKMULTISIG)
+    .into_script();
+  assert!(matches!(
+    parse_multisig(&threshold_too_high),
+    Err(Error::InvalidWitness)
+  ));
 }
 
 #[test]

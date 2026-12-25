@@ -543,6 +543,38 @@ fn create_bare_p2sh_sets_witness_utxo() {
 
   assert!(psbt.inputs[0].witness_utxo.is_some());
   assert!(psbt.inputs[0].non_witness_utxo.is_none());
+
+  // P2SH-P2WSH is a witness spend, so BIP-174 uses witness_utxo.
+  let p2sh_p2wsh = Address::from_str(P2SH_P2WSH_2OF2_ADDRESS)
+    .unwrap()
+    .assume_checked();
+  let witness_script = ScriptBuf::from_hex(P2SH_P2WSH_2OF2_WITNESS_SCRIPT).unwrap();
+  let psbt = create_bip322_psbt(
+    &p2sh_p2wsh,
+    "foo",
+    Some(&witness_script),
+    &[],
+    LockParams::default(),
+  )
+  .unwrap();
+  assert!(psbt.inputs[0].witness_utxo.is_some());
+  assert!(psbt.inputs[0].non_witness_utxo.is_none());
+
+  // Bare P2SH multisig is a legacy spend, so BIP-174 requires non_witness_utxo.
+  let bare_p2sh = Address::from_str(P2SH_MULTISIG_2OF2_ADDRESS)
+    .unwrap()
+    .assume_checked();
+  let redeem_script = ScriptBuf::from_hex(P2SH_MULTISIG_2OF2_REDEEM_SCRIPT).unwrap();
+  let psbt = create_bip322_psbt(
+    &bare_p2sh,
+    "foo",
+    Some(&redeem_script),
+    &[],
+    LockParams::default(),
+  )
+  .unwrap();
+  assert!(psbt.inputs[0].witness_utxo.is_none());
+  assert!(psbt.inputs[0].non_witness_utxo.is_some());
 }
 
 #[test]
@@ -820,5 +852,42 @@ fn producers_reject_oversized_redeem_scripts() {
   assert!(matches!(
     finalize_bip322_psbt(psbt),
     Err(Error::InvalidWitness)
+  ));
+
+  // A 520-byte redeem script is at the inclusive limit (passes size checks,
+  // failing later on prevout/challenge mismatch rather than InvalidWitness).
+  let max_redeem =
+    ScriptBuf::from_bytes(vec![opcodes::all::OP_NOP.to_u8(); MAX_SCRIPT_ELEMENT_SIZE]);
+  let max_address = Address::p2sh(&max_redeem, bitcoin::Network::Bitcoin).unwrap();
+  assert!(create_bip322_psbt(
+    &max_address,
+    "foo",
+    Some(&max_redeem),
+    &[],
+    LockParams::default()
+  )
+  .is_ok());
+
+  let other_address = Address::from_str(P2SH_MULTISIG_2OF2_ADDRESS)
+    .unwrap()
+    .assume_checked();
+  let other_to_spend = create_to_spend(&other_address, "foo");
+  let mut other_psbt =
+    create_bip322_psbt(&other_address, "foo", None, &[], LockParams::default()).unwrap();
+  assert!(matches!(
+    create_message_signature_p2sh_multisig(
+      &mut other_psbt,
+      &[private_key],
+      &max_redeem,
+      &other_to_spend.output[0],
+      0,
+    ),
+    Err(Error::WitnessScriptMismatch)
+  ));
+  other_psbt.inputs[0].redeem_script = Some(max_redeem);
+  other_psbt.inputs[0].non_witness_utxo = Some(other_to_spend);
+  assert!(matches!(
+    finalize_bip322_psbt(other_psbt),
+    Err(Error::WitnessScriptMismatch)
   ));
 }

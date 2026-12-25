@@ -479,6 +479,8 @@ fn encoded_psbt_non_witness_utxo_over_the_item_limit_is_inconclusive() {
 
 #[test]
 fn witness_item_limit_boundaries_are_inclusive() {
+  assert_eq!(MAX_WITNESS_ITEMS, 1003);
+
   let at_limit = witness_with_empty_items(MAX_WITNESS_ITEMS, &[]);
   let mut bytes = Vec::new();
   at_limit.consensus_encode(&mut bytes).unwrap();

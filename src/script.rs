@@ -35,10 +35,7 @@ pub(crate) fn parse_multisig(script: &bitcoin::Script) -> Result<(usize, Vec<Pub
   };
 
   let key_instructions = &instructions[1..instructions.len() - 2];
-  if key_instructions.len() != total_keys
-    || required_signatures < 1
-    || required_signatures > total_keys
-  {
+  if key_instructions.len() != total_keys || required_signatures > total_keys {
     return Err(Error::InvalidWitness);
   }
 
