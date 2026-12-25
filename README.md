@@ -26,7 +26,9 @@ The goal is to provide a full signing and verifying library similar to
 [this](https://github.com/ACken2/bip322-js/tree/main) Javascript library.
 
 PSBT interoperability is currently limited to PSBTv0. PSBTv2 signing requests
-are not supported by the PSBT creator, signer, or finalizer roles.
+are not supported by the PSBT creator, signer, or finalizer roles. Taproot
+script-path PSBT signing and finalization are not supported; only key-path
+spends are.
 
 ## Network
 
@@ -36,6 +38,15 @@ therefore verify for equivalent mainnet, testnet, or signet `scriptPubKey`s.
 The encoded APIs parse addresses with `Address::from_str(..).assume_checked()`
 and do not compare the WIF network with the address network. Callers that
 require a particular network must enforce that policy themselves.
+
+## Limits
+
+Encoded simple and full proofs are limited to 4 MB decoded, which is
+consensus-derived. Encoded proof-of-funds packets are limited to
+`MAX_POF_DECODED_SIZE` (16 MiB); larger packets are reported as
+`Verification::Inconclusive`. Witnesses over the local item limit are `Invalid`
+for v0 addresses and `Inconclusive` for v1 and later, where upgradeable rules
+may apply.
 
 ## Test Vectors
 

@@ -34,6 +34,8 @@ pub enum Error {
     #[snafu(source(from(bitcoin::psbt::ExtractTxError, Box::new)))]
     source: Box<bitcoin::psbt::ExtractTxError>,
   },
+  #[snafu(display("To spend transaction invalid"))]
+  ToSpendInvalid,
   #[snafu(display("To sign transaction invalid"))]
   ToSignInvalid,
   #[snafu(display("Base64 decode error for transaction `{transaction}`"))]
@@ -59,6 +61,8 @@ pub enum Error {
     length: usize,
     encoded_signature: Vec<u8>,
   },
+  #[snafu(display("Encoded signature is {length} bytes, maximum is {max}"))]
+  EncodedSignatureTooLong { length: usize, max: usize },
   #[snafu(display("Invalid signature"))]
   SignatureInvalid { source: bitcoin::secp256k1::Error },
   #[snafu(display("Invalid sighash"))]
