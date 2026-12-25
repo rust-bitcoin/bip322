@@ -539,4 +539,116 @@ fn interpreter_tapscript_annex_timelocks_rejected() {
     verify_full(&address, "foo", tx),
     Verification::Inconclusive
   ));
+
+  // Negative nVersion casts to u32 >= 2 under BIP-68 / BIP-112.
+  let (address, mut tx) = p2tr_timelock_spend(&csv, &private_key, locks, Version(-1));
+  tx.input[0].witness.push([0x50]);
+  assert!(matches!(
+    verify_full(&address, "foo", tx),
+    Verification::Inconclusive
+  ));
+}
+
+#[test]
+fn interpreter_csv_unsigned_version_comparison() {
+  let secp = Secp256k1::new();
+  let private_key = PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap();
+  let witness_script = format!("and_v(v:pk({}),older(10))", private_key.public_key(&secp))
+    .parse::<miniscript::Miniscript<bitcoin::PublicKey, miniscript::Segwitv0>>()
+    .unwrap()
+    .encode();
+
+  let locks = LockParams {
+    lock_time: LockTime::ZERO,
+    sequence: Sequence(10),
+  };
+
+  let sign_with_version = |version: Version| {
+    let (address, mut tx, _sig) =
+      p2wsh_interpreter_spend(&witness_script, &private_key, EcdsaSighashType::All, locks);
+    tx.version = version;
+    let sighash = SighashCache::new(&tx)
+      .p2wsh_signature_hash(0, &witness_script, Amount::ZERO, EcdsaSighashType::All)
+      .unwrap();
+    let signature = bitcoin::ecdsa::Signature {
+      signature: secp.sign_ecdsa(
+        &Message::from_digest(sighash.to_byte_array()),
+        &private_key.inner,
+      ),
+      sighash_type: EcdsaSighashType::All,
+    };
+    tx.input[0].witness = Witness::from_slice(&[signature.to_vec(), witness_script.to_bytes()]);
+    verify_full(&address, "foo", tx)
+  };
+
+  // Version 1 < 2 -> fails BIP-112 CSV.
+  assert!(matches!(
+    sign_with_version(Version(1)),
+    Verification::Invalid(Error::ScriptNotSatisfied)
+  ));
+  // Version -1 (0xFFFF_FFFFu32 >= 2) -> satisfies BIP-112 CSV; version is an
+  // upgradeable rule so the verdict is Inconclusive.
+  assert!(matches!(
+    sign_with_version(Version(-1)),
+    Verification::Inconclusive
+  ));
+}
+
+#[test]
+fn interpreter_pkh_tapscript_unknown_key_vs_p2wsh_invalid_key() {
+  let private_key = PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap();
+
+  // Tapscript `pkh(H)` spent with a 33-byte BIP-342 unknown public key type
+  // must remain Inconclusive (both without and with an annex).
+  let unknown_key = [0x02u8; 33];
+  let tapscript = ScriptBuf::builder()
+    .push_opcode(opcodes::all::OP_DUP)
+    .push_opcode(opcodes::all::OP_HASH160)
+    .push_slice(bitcoin::PubkeyHash::hash(&unknown_key))
+    .push_opcode(opcodes::all::OP_EQUALVERIFY)
+    .push_opcode(opcodes::all::OP_CHECKSIG)
+    .into_script();
+  let (address, mut tx, _sig, control_block) =
+    p2tr_script_path_spend(&tapscript, &private_key, TapSighashType::Default);
+  tx.input[0].witness = Witness::from_slice(&[
+    vec![0x01u8; 64],
+    unknown_key.to_vec(),
+    tapscript.to_bytes(),
+    control_block.clone(),
+  ]);
+  assert!(matches!(
+    verify_full(&address, "foo", tx.clone()),
+    Verification::Inconclusive
+  ));
+
+  tx.input[0].witness.push([0x50]);
+  assert!(matches!(
+    verify_full(&address, "foo", tx),
+    Verification::Inconclusive
+  ));
+
+  // Non-Taproot P2WSH `pkh(H)` spent with a malformed/hybrid ECDSA public key
+  // must still be rejected as Invalid(InvalidPublicKey).
+  let secp = Secp256k1::new();
+  let mut hybrid_key = private_key.inner.public_key(&secp).serialize_uncompressed();
+  hybrid_key[0] = if hybrid_key[64] & 1 == 0 { 0x06 } else { 0x07 };
+  let witness_script = ScriptBuf::builder()
+    .push_opcode(opcodes::all::OP_DUP)
+    .push_opcode(opcodes::all::OP_HASH160)
+    .push_slice(bitcoin::PubkeyHash::hash(&hybrid_key))
+    .push_opcode(opcodes::all::OP_EQUALVERIFY)
+    .push_opcode(opcodes::all::OP_CHECKSIG)
+    .into_script();
+  let (wsh_addr, mut wsh_tx, sig) = p2wsh_interpreter_spend(
+    &witness_script,
+    &private_key,
+    EcdsaSighashType::All,
+    LockParams::default(),
+  );
+  wsh_tx.input[0].witness =
+    Witness::from_slice(&[sig.to_vec(), hybrid_key.to_vec(), witness_script.to_bytes()]);
+  assert!(matches!(
+    verify_full(&wsh_addr, "foo", wsh_tx),
+    Verification::Invalid(Error::InvalidPublicKey)
+  ));
 }

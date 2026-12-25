@@ -29,6 +29,9 @@ coverage:
 mutants:
   cargo mutants -- --lib --all-features
 
+differential:
+  cargo test --manifest-path differential/Cargo.toml
+
 locks:
   #!/usr/bin/env bash
   set -euo pipefail

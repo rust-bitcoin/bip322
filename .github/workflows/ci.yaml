@@ -85,3 +85,20 @@ jobs:
         run: rustup target add i686-unknown-linux-gnu
       - name: "Run test on i686"
         run: cargo test --target i686-unknown-linux-gnu
+
+  Differential:
+    name: Differential tests (bitcoinkernel)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: "Checkout repo"
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: "Select toolchain"
+        uses: dtolnay/rust-toolchain@stable
+      - name: "Install C++ build prerequisites"
+        run: sudo apt-get update -y && sudo apt-get install -y cmake build-essential pkg-config
+      - name: "Run differential tests"
+        run: cargo test --manifest-path differential/Cargo.toml

@@ -43,11 +43,13 @@ pub(crate) fn verify_with_interpreter(spend: &Spend) -> Result<InputVerification
       {
         return Err(Error::ScriptNotSatisfied)
       }
-      Ok(SatisfiedConstraint::RelativeTimelock { .. }) if spend.to_sign().version < Version(2) => {
+      Ok(SatisfiedConstraint::RelativeTimelock { .. })
+        if relative_timelock_disabled_by_version(spend.to_sign().version) =>
+      {
         return Err(Error::ScriptNotSatisfied)
       }
       Ok(_) => {}
-      Err(error) => match required_rule_failure(error) {
+      Err(error) => match required_rule_failure(error, spend) {
         Some(error) => return Err(error),
         None => return Ok(InputVerification::Inconclusive),
       },
@@ -57,9 +59,15 @@ pub(crate) fn verify_with_interpreter(spend: &Spend) -> Result<InputVerification
   Ok(InputVerification::Inconclusive)
 }
 
+/// BIP-68 / BIP-112 checks `static_cast<uint32_t>(nVersion) < 2`, so negative
+/// `i32` versions (e.g. `-1`, which is `0xFFFF_FFFFu32`) still enable CSV.
+fn relative_timelock_disabled_by_version(version: Version) -> bool {
+  (version.0 as u32) < 2
+}
+
 /// Maps an interpreter error to the required-rule failure it proves. Unsupported
 /// or ambiguous evaluation returns `None` and stays inconclusive.
-fn required_rule_failure(error: InterpreterError) -> Option<Error> {
+fn required_rule_failure(error: InterpreterError, spend: &Spend) -> Option<Error> {
   match error {
     InterpreterError::AbsoluteLockTimeNotMet(_)
     | InterpreterError::AbsoluteLockTimeComparisonInvalid(_, _)
@@ -95,6 +103,9 @@ fn required_rule_failure(error: InterpreterError) -> Option<Error> {
     | InterpreterError::NonEmptyScriptSig
     | InterpreterError::UnexpectedStackBoolean
     | InterpreterError::UnexpectedStackElementPush => Some(Error::InvalidWitness),
+    // In Tapscript (BIP-342), non-empty keys of length != 32 are upgradeable
+    // unknown public key types, which miniscript reports as PubkeyParseError.
+    InterpreterError::PubkeyParseError if matches!(spend.kind(), SpendKind::P2tr { .. }) => None,
     InterpreterError::PubkeyParseError
     | InterpreterError::XOnlyPublicKeyParseError
     | InterpreterError::UncompressedPubkey => Some(Error::InvalidPublicKey),
@@ -172,12 +183,14 @@ pub(crate) fn verify_taproot_annex_required_rules(spend: &Spend) -> Result<()> {
       Ok(SatisfiedConstraint::AbsoluteTimelock { .. }) if txin.sequence == Sequence::MAX => {
         return Err(Error::ScriptNotSatisfied)
       }
-      Ok(SatisfiedConstraint::RelativeTimelock { .. }) if spend.to_sign().version < Version(2) => {
+      Ok(SatisfiedConstraint::RelativeTimelock { .. })
+        if relative_timelock_disabled_by_version(spend.to_sign().version) =>
+      {
         return Err(Error::ScriptNotSatisfied)
       }
       Ok(_) => {}
       Err(error) => {
-        if let Some(error) = required_rule_failure(error) {
+        if let Some(error) = required_rule_failure(error, spend) {
           return Err(error);
         }
         return Ok(());
