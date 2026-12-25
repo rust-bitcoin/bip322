@@ -54,6 +54,13 @@ may apply.
 - from [bip322-js](https://github.com/ACken2/bip322-js/blob/main/test/Verifier.test.ts)
 - from [BIP-322](https://github.com/bitcoin/bips/blob/master/bip-0322.mediawiki#test-vectors)
 
+## Signing Randomness
+
+By default, Taproot Schnorr signing is deterministic (`no_aux_rand`) so builds
+remain dependency-minimal and WASM-friendly. Enable the optional `rand` feature
+to supply fresh OS-backed BIP-340 auxiliary randomness in `sign_*` and
+`sign_bip322_psbt_input` for side-channel defense in depth.
+
 ## MSRV
 
 At the moment the Minimum Supported Rust Version (MSRV) is 1.74.

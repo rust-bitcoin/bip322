@@ -68,11 +68,13 @@ pub fn sign_bip322_psbt_input(
 
     psbt.inputs[input_index].tap_internal_key = Some(x_only_public_key);
 
-    let signature = secp.sign_schnorr_no_aux_rand(
-      &secp256k1::Message::from_digest_slice(sighash.as_ref())
-        .expect("should be cryptographically secure hash"),
-      &key_pair,
-    );
+    let msg = secp256k1::Message::from_digest_slice(sighash.as_ref())
+      .expect("should be cryptographically secure hash");
+    let signature = if let Some(aux_rand) = default_aux_rand() {
+      secp.sign_schnorr_with_aux_rand(&msg, &key_pair, &aux_rand)
+    } else {
+      secp.sign_schnorr_no_aux_rand(&msg, &key_pair)
+    };
 
     psbt.inputs[input_index].tap_key_sig = Some(bitcoin::taproot::Signature {
       signature,
