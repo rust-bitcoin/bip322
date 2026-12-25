@@ -58,8 +58,10 @@ may apply.
 
 By default, Taproot Schnorr signing is deterministic (`no_aux_rand`) so builds
 remain dependency-minimal and WASM-friendly. Enable the optional `rand` feature
-to supply fresh OS-backed BIP-340 auxiliary randomness in `sign_*` and
-`sign_bip322_psbt_input` for side-channel defense in depth.
+to supply fresh OS-seeded BIP-340 auxiliary randomness in `sign_*` and
+`sign_bip322_psbt_input` for side-channel defense in depth. Calling
+`create_message_signature_taproot` with `aux_rand: None` remains deterministic
+even when `rand` is enabled.
 
 ## MSRV
 
