@@ -50,12 +50,15 @@ impl<'a> CommittedScript<'a> {
 pub(crate) struct BoundPublicKey(PublicKey);
 
 impl BoundPublicKey {
-  /// The key `bytes` encode, if it is compressed and hashes to the P2WPKH
-  /// program `hash`.
+  /// The key `bytes` encode, if it hashes to the P2WPKH program `hash`.
+  ///
+  /// BIP-322 enforces `STRICTENC` (which rejects hybrid keys) rather than
+  /// `WITNESS_PUBKEYTYPE`, so uncompressed keys are accepted in verification
+  /// to match Bitcoin consensus and the official BIP-322 test vectors.
   pub(crate) fn p2wpkh(hash: &WPubkeyHash, bytes: &[u8]) -> Result<Self> {
     let key = PublicKey::from_slice(bytes).map_err(|_| Error::InvalidPublicKey)?;
 
-    if key.wpubkey_hash().context(error::UncompressedPublicKey)? != *hash {
+    if WPubkeyHash::hash(bytes) != *hash {
       return Err(Error::PublicKeyMismatch);
     }
 
@@ -141,11 +144,13 @@ impl<'a> TapLeaf<'a> {
     self.stack_len
   }
 
-  /// The leaf script, if the control block claims it is a tapscript. The
-  /// claim is not committed to, so it may only feed required-rule scans,
-  /// which can reject a proof but never accept one.
+  /// The leaf script, if the control block claims it is an executable
+  /// tapscript (version `0xc0` without `OP_SUCCESSx`). The claim is not
+  /// committed to, so it may only feed required-rule scans, which can reject a
+  /// proof but never accept one.
   pub(crate) fn claimed_tapscript(&self) -> Option<&'a Script> {
-    (self.control.leaf_version == LeafVersion::TapScript).then_some(self.script)
+    (self.control.leaf_version == LeafVersion::TapScript && !contains_op_success(self.script))
+      .then_some(self.script)
   }
 
   /// The leaf, if the control block commits `output_key` to it.

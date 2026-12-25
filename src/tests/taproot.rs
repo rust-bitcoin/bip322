@@ -420,6 +420,28 @@ fn op_success_decode_order_is_preserved() {
     verdict(vec![0x4c, 0x01, 0x07, 0x50, 0x02, 0xaa]),
     Verification::Inconclusive
   ));
+
+  // OP_SUCCESSx supersedes Tapscript semantics, so a 0xab byte inside a
+  // committed OP_SUCCESSx leaf must stay Inconclusive rather than trigger
+  // CodeSeparator.
+  assert!(matches!(
+    verdict(vec![0x50, opcodes::all::OP_CODESEPARATOR.to_u8()]),
+    Verification::Inconclusive
+  ));
+
+  // An uncommitted OP_SUCCESSx + 0xab leaf must still be rejected as Invalid.
+  let private_key = PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap();
+  let committed = ScriptBuf::from_bytes(vec![0x51]);
+  let (address, mut tx, _signature, control_block) =
+    p2tr_script_path_spend(&committed, &private_key, TapSighashType::Default);
+  tx.input[0].witness = Witness::from_slice(&[
+    vec![0x50, opcodes::all::OP_CODESEPARATOR.to_u8()],
+    control_block,
+  ]);
+  assert!(matches!(
+    verify_full(&address, "foo", tx),
+    Verification::Invalid(Error::ScriptNotSatisfied)
+  ));
 }
 
 #[test]

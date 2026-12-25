@@ -30,6 +30,13 @@ are not supported by the PSBT creator, signer, or finalizer roles. Taproot
 script-path PSBT signing and finalization are not supported; only key-path
 spends are.
 
+## Proof of Funds
+
+Offline proof-of-funds verification checks cryptographic validity against the
+UTXO data embedded in the PSBT. Callers must independently confirm on-chain
+that every proven outpoint (`unsigned_tx.input[1..]`) exists, is unspent, and
+matches the claimed `scriptPubKey` and `value`.
+
 ## Network
 
 A BIP-322 proof binds the `scriptPubKey`, not the network. The same proof can
@@ -53,6 +60,15 @@ may apply.
 - from Bitcoin Core [repo](https://github.com/bitcoin/bitcoin/blob/29b28d07fa958b89e1c7916fda5d8654474cf495/src/test/util_tests.cpp#L2747)
 - from [bip322-js](https://github.com/ACken2/bip322-js/blob/main/test/Verifier.test.ts)
 - from [BIP-322](https://github.com/bitcoin/bips/blob/master/bip-0322.mediawiki#test-vectors)
+
+## Signing Randomness
+
+By default, Taproot Schnorr signing is deterministic (`no_aux_rand`) so builds
+remain dependency-minimal and WASM-friendly. Enable the optional `rand` feature
+to supply fresh OS-seeded BIP-340 auxiliary randomness in `sign_*` and
+`sign_bip322_psbt_input` for side-channel defense in depth. Calling
+`create_message_signature_taproot` with `aux_rand: None` remains deterministic
+even when `rand` is enabled.
 
 ## MSRV
 

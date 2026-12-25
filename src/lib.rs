@@ -5,7 +5,7 @@ use {
     address::AddressData,
     consensus::Decodable,
     consensus::Encodable,
-    hashes::Hash,
+    hashes::{sha256, Hash, HashEngine},
     key::{Keypair, TapTweak},
     opcodes,
     psbt::Psbt,
@@ -17,7 +17,6 @@ use {
     Address, Amount, EcdsaSighashType, OutPoint, PrivateKey, PublicKey, Script, ScriptBuf,
     Sequence, Transaction, TxIn, TxOut, Witness,
   },
-  sha2::{Digest, Sha256},
   snafu::{ResultExt, Snafu},
   std::str::FromStr,
 };

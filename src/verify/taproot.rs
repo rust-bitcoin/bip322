@@ -195,7 +195,7 @@ fn verify_schnorr(
 
 /// Whether the tapscript contains an OP_SUCCESSx opcode before its first
 /// undecodable push.
-fn contains_op_success(tapscript: &Script) -> bool {
+pub(super) fn contains_op_success(tapscript: &Script) -> bool {
   for instruction in tapscript.instructions() {
     match instruction {
       Ok(Instruction::Op(opcode))

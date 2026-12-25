@@ -187,6 +187,22 @@ impl<'a> Spend<'a> {
     .any(is_naked_zero_timelock)
   }
 
+  /// The signature operation cost of this input's P2SH redeem script or
+  /// witness v0 program, per BIP-141 (`GetTransactionSigOpCost`).
+  pub(crate) fn input_sigops_cost(&self) -> usize {
+    match &self.kind {
+      SpendKind::P2sh { redeem, .. } => {
+        script_sigops(redeem.script(), true).saturating_mul(WITNESS_SCALE_FACTOR)
+      }
+      SpendKind::P2wpkh(_) => 1,
+      SpendKind::P2wsh(witness_script) => script_sigops(witness_script.script(), true),
+      SpendKind::P2pkh(_)
+      | SpendKind::P2tr { .. }
+      | SpendKind::UnknownWitness
+      | SpendKind::Bare => 0,
+    }
+  }
+
   /// The script this input executes after its scriptPubKey: the committed
   /// redeem or witness script, or the tapscript a script-path witness claims.
   /// The tapscript is not committed to yet, so this may only feed
@@ -376,6 +392,64 @@ fn check_witness_stack<'a>(mut stack: impl ExactSizeIterator<Item = &'a [u8]>) -
     return Err(Error::InvalidWitness);
   }
   Ok(())
+}
+
+/// Consensus signature operation cost of `to_sign`, per BIP-141
+/// (`GetTransactionSigOpCost`).
+pub(crate) fn transaction_sigops_cost(to_sign: &Transaction, spends: &[Spend]) -> usize {
+  let legacy_inputs: usize = to_sign
+    .input
+    .iter()
+    .map(|input| script_sigops(&input.script_sig, false))
+    .fold(0usize, usize::saturating_add);
+  let legacy_outputs: usize = to_sign
+    .output
+    .iter()
+    .map(|output| script_sigops(&output.script_pubkey, false))
+    .fold(0usize, usize::saturating_add);
+  let legacy_cost = legacy_inputs
+    .saturating_add(legacy_outputs)
+    .saturating_mul(WITNESS_SCALE_FACTOR);
+
+  spends.iter().fold(legacy_cost, |acc, spend| {
+    acc.saturating_add(spend.input_sigops_cost())
+  })
+}
+
+/// Counts signature operations in `script`, matching Bitcoin Core's
+/// `CScript::GetSigOpCount(accurate)`.
+fn script_sigops(script: &Script, accurate: bool) -> usize {
+  let mut count: usize = 0;
+  let mut last_opcode = None;
+  for instruction in script.instructions() {
+    match instruction {
+      Ok(Instruction::Op(opcode)) => {
+        match opcode {
+          opcodes::all::OP_CHECKSIG | opcodes::all::OP_CHECKSIGVERIFY => {
+            count = count.saturating_add(1);
+          }
+          opcodes::all::OP_CHECKMULTISIG | opcodes::all::OP_CHECKMULTISIGVERIFY => {
+            let sigops = if accurate {
+              match last_opcode.map(bitcoin::Opcode::to_u8) {
+                Some(number @ 0x51..=0x60) => usize::from(number - 0x50),
+                _ => MAX_PUBKEYS_PER_MULTISIG,
+              }
+            } else {
+              MAX_PUBKEYS_PER_MULTISIG
+            };
+            count = count.saturating_add(sigops);
+          }
+          _ => {}
+        }
+        last_opcode = Some(opcode);
+      }
+      Ok(Instruction::PushBytes(_)) => {
+        last_opcode = None;
+      }
+      Err(_) => break,
+    }
+  }
+  count
 }
 
 /// Whether a script contains OP_CODESEPARATOR as an opcode (occurrences

@@ -133,27 +133,69 @@ fn sign_p2sh_p2wpkh_rejects_mismatched_key() {
 }
 
 #[test]
-fn verify_p2sh_p2wpkh_rejects_uncompressed_witness_key() {
-  let address = Address::from_str(NESTED_SEGWIT_ADDRESS)
+fn verify_p2sh_p2wpkh_uncompressed_and_hybrid_witness_keys() {
+  let secp = Secp256k1::new();
+  let private_key = PrivateKey::from_wif(UNCOMPRESSED_WIF_PRIVATE_KEY).unwrap();
+  let uncompressed = private_key.public_key(&secp).to_bytes();
+  assert_eq!(uncompressed.len(), 65);
+  assert_eq!(uncompressed[0], 0x04);
+
+  let redeem = ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::hash(&uncompressed));
+  let address = Address::p2sh(&redeem, bitcoin::Network::Bitcoin).unwrap();
+  let to_spend = create_to_spend(&address, "foo");
+  let mut to_sign = create_to_sign(&to_spend, None, LockParams::default())
+    .unwrap()
+    .unsigned_tx;
+  let sighash = SighashCache::new(&mut to_sign)
+    .p2wpkh_signature_hash(0, &redeem, Amount::ZERO, EcdsaSighashType::All)
+    .unwrap();
+  let sig = bitcoin::ecdsa::Signature {
+    signature: secp.sign_ecdsa(
+      &Message::from_digest(sighash.to_byte_array()),
+      &private_key.inner,
+    ),
+    sighash_type: EcdsaSighashType::All,
+  };
+  to_sign.input[0].script_sig = push_only_script(&redeem);
+  to_sign.input[0].witness = Witness::from_slice(&[sig.to_vec(), uncompressed.clone()]);
+
+  // BIP-322 enforces STRICTENC rather than WITNESS_PUBKEYTYPE, so a valid
+  // uncompressed witness key verifies.
+  assert_valid(verify_full(&address, "foo", to_sign.clone()));
+
+  // A hybrid public key (0x06/0x07) violates STRICTENC and must be rejected.
+  let mut hybrid = uncompressed;
+  hybrid[0] = 0x06 | (hybrid[64] & 1);
+  let hybrid_redeem = ScriptBuf::new_p2wpkh(&bitcoin::WPubkeyHash::hash(&hybrid));
+  let hybrid_address = Address::p2sh(&hybrid_redeem, bitcoin::Network::Bitcoin).unwrap();
+  let hybrid_to_spend = create_to_spend(&hybrid_address, "foo");
+  let mut hybrid_to_sign = create_to_sign(&hybrid_to_spend, None, LockParams::default())
+    .unwrap()
+    .unsigned_tx;
+  hybrid_to_sign.input[0].script_sig = push_only_script(&hybrid_redeem);
+  hybrid_to_sign.input[0].witness = Witness::from_slice(&[sig.to_vec(), hybrid]);
+  assert!(matches!(
+    verify_full(&hybrid_address, "foo", hybrid_to_sign),
+    Verification::Invalid(Error::InvalidPublicKey)
+  ));
+
+  // An unrelated uncompressed witness key still fails with PublicKeyMismatch.
+  let other_address = Address::from_str(NESTED_SEGWIT_ADDRESS)
     .unwrap()
     .assume_checked();
-  let mut to_sign = crate::sign::sign_full(
-    &address,
+  let mut other_to_sign = crate::sign::sign_full(
+    &other_address,
     "foo",
     &[PrivateKey::from_wif(NESTED_SEGWIT_WIF_PRIVATE_KEY).unwrap()],
     None,
     LockParams::default(),
   )
   .unwrap();
-  let pub_key = PrivateKey::from_wif(UNCOMPRESSED_WIF_PRIVATE_KEY)
-    .unwrap()
-    .public_key(&Secp256k1::new());
-
-  to_sign.input[0].witness = Witness::from_slice(&[vec![0; 71], pub_key.to_bytes()]);
-
+  other_to_sign.input[0].witness =
+    Witness::from_slice(&[vec![0; 71], private_key.public_key(&secp).to_bytes()]);
   assert!(matches!(
-    crate::verify::verify_full(&address, "foo", to_sign),
-    Verification::Invalid(Error::UncompressedPublicKey { .. })
+    verify_full(&other_address, "foo", other_to_sign),
+    Verification::Invalid(Error::PublicKeyMismatch)
   ));
 }
 

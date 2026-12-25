@@ -20,7 +20,7 @@ pub(super) fn sign_input(
       single_key(private_keys)?,
       prevouts,
       input_index,
-      None,
+      default_aux_rand(),
     )?
   } else if spk.is_p2wsh() {
     let ws = witness_script.ok_or(Error::InvalidWitness)?;
@@ -476,6 +476,23 @@ pub fn create_message_signature_p2pkh(
   );
 
   Ok(Witness::new())
+}
+
+/// Returns fresh BIP-340 auxiliary randomness when the `rand` feature is
+/// enabled, or `None` for deterministic signing otherwise.
+pub(crate) fn default_aux_rand() -> Option<[u8; 32]> {
+  #[cfg(feature = "rand")]
+  {
+    use rand::RngCore;
+
+    let mut aux_rand = [0u8; 32];
+    rand::rng().fill_bytes(&mut aux_rand);
+    Some(aux_rand)
+  }
+  #[cfg(not(feature = "rand"))]
+  {
+    None
+  }
 }
 
 fn single_key(private_keys: &[PrivateKey]) -> Result<&PrivateKey> {

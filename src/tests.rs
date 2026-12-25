@@ -1,4 +1,4 @@
-use {super::*, bitcoin::hashes::sha256, rand::RngCore};
+use {super::*, rand::RngCore};
 
 mod codeseparator;
 mod encoding;
