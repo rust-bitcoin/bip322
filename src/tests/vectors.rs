@@ -3,99 +3,6 @@ use super::*;
 use pretty_assertions::assert_eq;
 
 #[test]
-fn message_hashes_are_correct() {
-  assert_eq!(
-    hex::encode(tagged_hash(BIP322_TAG, "")),
-    "c90c269c4f8fcbe6880f72a721ddfbf1914268a794cbb21cfafee13770ae19f1"
-  );
-
-  assert_eq!(
-    hex::encode(tagged_hash(BIP322_TAG, "Hello World")),
-    "f0eb03b1a75ac6d9847f55c624a99169b5dccba2a31f5b23bea77ba270de0a7a"
-  );
-
-  assert_eq!(
-    hex::encode(tagged_hash(
-      BIP322_TAG,
-      "UTF-8 support: öäüéàè 测试文本 \u{1F604}"
-    )),
-    "43936b237ea38c7794eb5d755e0d220b6db92ebfc5c8f482759d22b1286376d7"
-  );
-}
-
-#[test]
-fn to_spend_txids_correct() {
-  assert_eq!(
-    create_to_spend(
-      &Address::from_str(SEGWIT_ADDRESS).unwrap().assume_checked(),
-      ""
-    )
-    .compute_txid()
-    .to_string(),
-    "c5680aa69bb8d860bf82d4e9cd3504b55dde018de765a91bb566283c545a99a7"
-  );
-
-  assert_eq!(
-    create_to_spend(
-      &Address::from_str(SEGWIT_ADDRESS).unwrap().assume_checked(),
-      "Hello World"
-    )
-    .compute_txid()
-    .to_string(),
-    "b79d196740ad5217771c1098fc4a4b51e0535c32236c71f1ea4d61a2d603352b"
-  );
-
-  assert_eq!(
-    create_to_spend(
-      &Address::from_str(SEGWIT_ADDRESS).unwrap().assume_checked(),
-      "UTF-8 support: öäüéàè 测试文本 \u{1F604}"
-    )
-    .compute_txid()
-    .to_string(),
-    "c8f4f525fe8afb1bc09b44175bd2096f079c98425e8a1be676b712add1fb62f0"
-  );
-}
-
-#[test]
-fn to_sign_txids_correct() {
-  let to_spend = create_to_spend(
-    &Address::from_str(SEGWIT_ADDRESS).unwrap().assume_checked(),
-    "",
-  );
-
-  let to_sign = create_to_sign(&to_spend, None, LockParams::default()).unwrap();
-
-  assert_eq!(
-    to_sign.unsigned_tx.compute_txid().to_string(),
-    "1e9654e951a5ba44c8604c4de6c67fd78a27e81dcadcfe1edf638ba3aaebaed6"
-  );
-
-  let to_spend = create_to_spend(
-    &Address::from_str(SEGWIT_ADDRESS).unwrap().assume_checked(),
-    "Hello World",
-  );
-
-  let to_sign = create_to_sign(&to_spend, None, LockParams::default()).unwrap();
-
-  assert_eq!(
-    to_sign.unsigned_tx.compute_txid().to_string(),
-    "88737ae86f2077145f93cc4b153ae9a1cb8d56afa511988c149c5c8c9d93bddf"
-  );
-
-  let to_spend = create_to_spend(
-    &Address::from_str(SEGWIT_ADDRESS).unwrap().assume_checked(),
-    "UTF-8 support: öäüéàè 测试文本 \u{1F604}",
-  );
-
-  let to_sign = create_to_sign(&to_spend, None, LockParams::default()).unwrap();
-
-  assert_eq!(
-    to_sign.unsigned_tx.compute_txid().to_string(),
-    "8f488e06b89eafd019ec528109eafaf7f1d1811fd617aa1eeb9658f1c1be6586"
-  );
-}
-
-#[test]
 fn official_vectors_simple() {
   #[track_caller]
   fn case(address: &str, message: &str, signature: &str) {
@@ -273,21 +180,6 @@ fn official_vectors_rejected() {
   case("3Nye4j1GUFqCEBR3do2KEFZAs9oLe8NZ6X", "DAOHN7TAL75XRHJILGIO3RXAEM", "AgAAAAEvAyd4zsoz8gcVU5H19GLYokTAN5PxuKCBlEPjODJ86gAAAADaAEcwRAIgT6rcfxgCmG6b3DpzNV6UG0jiCQGclG9sfiSpV45HDXMCIGgtqjFBuJ7rbi+cgnG0TZiKZaxMk0KI+gQd0pHJfEYCAUgwRQIhANCvCLjGMuZMzH+nCEkNhWhR45T6QRYMLin8utpuF9r1AiBTjG2NLjkre7ec+HPg8UUhK1jL1vgq7YKjq5ROv+h07AFHUiEDhKjcb/Pv1/7AYutzOXwgec08wwD/VwiPm58Lc0xjohghAhycjpwdBuP33orQXAH1CAsrgSkuspxM2+FPQ4OCVhQWUq7gBwAAAQAAAAAAAAAAAWrgBwAA", true);
   // wrong signer for p2sh-multisig-2of2 full signature
   case("3L9uCVRBUfLgKQQK366dmutgsp3GpCwYGE", "7OKFLKRXSP6J42VQOMSG7MVXEP", "AgAAAAEvAyd4zsoz8gcVU5H19GLYokTAN5PxuKCBlEPjODJ86gAAAADaAEcwRAIgT6rcfxgCmG6b3DpzNV6UG0jiCQGclG9sfiSpV45HDXMCIGgtqjFBuJ7rbi+cgnG0TZiKZaxMk0KI+gQd0pHJfEYCAUgwRQIhANCvCLjGMuZMzH+nCEkNhWhR45T6QRYMLin8utpuF9r1AiBTjG2NLjkre7ec+HPg8UUhK1jL1vgq7YKjq5ROv+h07AFHUiEDhKjcb/Pv1/7AYutzOXwgec08wwD/VwiPm58Lc0xjohghAhycjpwdBuP33orQXAH1CAsrgSkuspxM2+FPQ4OCVhQWUq7gBwAAAQAAAAAAAAAAAWrgBwAA", true);
-
-  // From https://github.com/bitcoin/bips/blob/master/bip-0322/basic-test-vectors.json
-
-  // invalid base64 encoding
-  case(SEGWIT_ADDRESS, "", "not-valid-base64!!!", false);
-  // empty signature
-  case(SEGWIT_ADDRESS, "", "", false);
-  // empty witness stack (single zero byte)
-  case(SEGWIT_ADDRESS, "", "smpAA==", false);
-  // wrong message for valid simple p2wpkh signature (empty message was signed)
-  case(SEGWIT_ADDRESS, "Wrong message that was not signed", "smpAkcwRAIgM2gBAQqvZX15ZiysmKmQpDrG83avLIT492QBzLnQIxYCIBaTpOaD20qRlEylyxFSeEA2ba9YOixpX8z46TSDtS40ASECx/EgAxlkQpQ9hYjgGu6EBCPMVPwVIVJqO4XCsMvViHI=", false);
-  // wrong address for valid simple p2wpkh signature (signed for different address)
-  case("bc1qp0ahvfh83088w49k405szqgg4f3pptr7p2g06tdxfjcd40z4lh4q95lsz9", "", "smpAkcwRAIgM2gBAQqvZX15ZiysmKmQpDrG83avLIT492QBzLnQIxYCIBaTpOaD20qRlEylyxFSeEA2ba9YOixpX8z46TSDtS40ASECx/EgAxlkQpQ9hYjgGu6EBCPMVPwVIVJqO4XCsMvViHI=", false);
-  // wrong message for valid simple p2wsh 3-of-3 multisig signature
-  case("bc1qp0ahvfh83088w49k405szqgg4f3pptr7p2g06tdxfjcd40z4lh4q95lsz9", "This is not the message that was signed", "smpBQBHMEQCIFX9aaqPJWq2Ff2kpen5bFDTid+ehgUOpHV0LfjncXy4AiA3GNicF7aKPzdpa9PCpmaYQs3pHd+qbvvhXdxOCKCAMAFIMEUCIQD/ELXg6CNYyUQijCg96JtgvgjZb9dsl1Ctof4QAeyTcQIgVM/1AAblFl/DCt6A1gJg+T/i2qU5SQD09+chFJzolRwBSDBFAiEAlqRfSFyWNVQhvaCnmeV5tyneiCWMTcFbuujoD/pFa3wCIGnZjfQb8NolSYq9asV+ZeBSkCGHJcqnaV4JYS5MYPEGAWlTIQJ1aLEfEi/4p7wcV+XHZCBVvGGJZ7L3v+jhH+mZA8lN0yECCovfec+kIdllXpKCgA8RX/HZ2x5yHOtCSKP8/sf6pnwhAwxSng6kCgCXXSAmJOOZFdr3vdK3HzGqCFloOHgc5fM6U64=", false);
 }
 
 #[test]

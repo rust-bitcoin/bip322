@@ -607,3 +607,189 @@ fn p2sh_stack_is_limited_to_1000_items_of_520_bytes() {
     Verification::Invalid(Error::InvalidWitness)
   ));
 }
+
+#[test]
+fn sigops_cost_limit_boundary_and_weighting() {
+  // OP_0 OP_IF <body...> OP_ENDIF OP_1 — unexecuted sigops still count under
+  // Bitcoin consensus, and the non-miniscript script leaves the verdict
+  // Inconclusive unless the sigops cost exceeds MAX_BLOCK_SIGOPS_COST (80_000).
+  let unexecuted_sigops_script = |multisigs: usize, accurate_16: bool, checksigs: usize| {
+    let mut bytes = vec![opcodes::OP_0.to_u8(), opcodes::all::OP_IF.to_u8()];
+    if accurate_16 {
+      bytes.push(opcodes::all::OP_PUSHNUM_16.to_u8());
+      bytes.push(opcodes::all::OP_CHECKMULTISIG.to_u8());
+    }
+    bytes.extend(std::iter::repeat(opcodes::all::OP_CHECKMULTISIG.to_u8()).take(multisigs));
+    bytes.extend(std::iter::repeat(opcodes::all::OP_CHECKSIG.to_u8()).take(checksigs));
+    bytes.push(opcodes::all::OP_ENDIF.to_u8());
+    bytes.push(opcodes::all::OP_PUSHNUM_1.to_u8());
+    ScriptBuf::from_bytes(bytes)
+  };
+
+  let p2sh_max = unexecuted_sigops_script(199, false, 0); // 199 * 20 * 4 = 15_920 cost each
+
+  let verify_pof_scripts = |challenge_addr: &str,
+                            challenge_key: &str,
+                            p2sh_redeems: &[ScriptBuf],
+                            p2wsh_script: Option<&ScriptBuf>| {
+    let address = Address::from_str(challenge_addr).unwrap().assume_checked();
+    let private_key = PrivateKey::from_wif(challenge_key).unwrap();
+    let to_spend = create_to_spend(&address, "foo");
+
+    // Put all P2SH outputs in one shared prev_tx and any P2WSH output as witness_utxo.
+    let prev_tx = Transaction {
+      version: Version(2),
+      lock_time: LockTime::ZERO,
+      input: vec![TxIn::default()],
+      output: p2sh_redeems
+        .iter()
+        .map(|redeem| TxOut {
+          value: Amount::from_sat(1000),
+          script_pubkey: ScriptBuf::new_p2sh(&redeem.script_hash()),
+        })
+        .collect(),
+    };
+    let prev_txid = prev_tx.compute_txid();
+
+    let mut inputs = vec![TxIn {
+      previous_output: OutPoint {
+        txid: to_spend.compute_txid(),
+        vout: 0,
+      },
+      script_sig: ScriptBuf::new(),
+      sequence: Sequence::ZERO,
+      witness: Witness::new(),
+    }];
+    let mut prevouts = vec![to_spend.output[0].clone()];
+    for (vout, txout) in prev_tx.output.iter().enumerate() {
+      inputs.push(TxIn {
+        previous_output: OutPoint {
+          txid: prev_txid,
+          vout: vout as u32,
+        },
+        script_sig: ScriptBuf::new(),
+        sequence: Sequence::ZERO,
+        witness: Witness::new(),
+      });
+      prevouts.push(txout.clone());
+    }
+    if let Some(ws) = p2wsh_script {
+      inputs.push(TxIn {
+        previous_output: OutPoint {
+          txid: "2222222222222222222222222222222222222222222222222222222222222222"
+            .parse()
+            .unwrap(),
+          vout: 0,
+        },
+        script_sig: ScriptBuf::new(),
+        sequence: Sequence::ZERO,
+        witness: Witness::new(),
+      });
+      prevouts.push(TxOut {
+        value: Amount::from_sat(1000),
+        script_pubkey: ScriptBuf::new_p2wsh(&ws.wscript_hash()),
+      });
+    }
+
+    let unsigned = Transaction {
+      version: Version(0),
+      lock_time: LockTime::ZERO,
+      input: inputs,
+      output: vec![TxOut {
+        value: Amount::ZERO,
+        script_pubkey: op_return(),
+      }],
+    };
+    let mut psbt = Psbt::from_unsigned_tx(unsigned).unwrap();
+    psbt.inputs[0].witness_utxo = Some(to_spend.output[0].clone());
+    let challenge_witness = if address.script_pubkey().is_p2tr() {
+      create_message_signature_taproot(&psbt, &private_key, &prevouts, 0, None).unwrap()
+    } else {
+      create_message_signature_p2wpkh(&psbt, &private_key, &prevouts[0], 0).unwrap()
+    };
+    psbt.inputs[0].final_script_witness = Some(challenge_witness);
+
+    for (i, redeem) in p2sh_redeems.iter().enumerate() {
+      if i == 0 {
+        psbt.inputs[i + 1].non_witness_utxo = Some(prev_tx.clone());
+      }
+      psbt.inputs[i + 1].final_script_sig = Some(push_only_script(redeem));
+    }
+    if let Some(ws) = p2wsh_script {
+      let last = psbt.inputs.len() - 1;
+      psbt.inputs[last].witness_utxo = Some(prevouts[last].clone());
+      psbt.inputs[last].final_script_witness = Some(Witness::from_slice(&[ws.as_bytes()]));
+    }
+
+    verify_pof(&address, "foo", psbt)
+  };
+
+  // 5 * 15_920 + 5 * 20 * 4 = 80_000 (with P2TR challenge: +0 => 80_000, allowed).
+  let p2sh_400 = unexecuted_sigops_script(5, false, 0);
+  let at_limit_p2sh = vec![
+    p2sh_max.clone(),
+    p2sh_max.clone(),
+    p2sh_max.clone(),
+    p2sh_max.clone(),
+    p2sh_max.clone(),
+    p2sh_400,
+  ];
+  assert!(matches!(
+    verify_pof_scripts(TAPROOT_ADDRESS, WIF_PRIVATE_KEY, &at_limit_p2sh, None),
+    Verification::Inconclusive
+  ));
+
+  // Same P2SH inputs with a P2WPKH challenge (+1 witness sigop => 80_001, rejected).
+  assert!(matches!(
+    verify_pof_scripts(SEGWIT_ADDRESS, WIF_PRIVATE_KEY, &at_limit_p2sh, None),
+    Verification::Invalid(Error::ToSignInvalid)
+  ));
+
+  // Accurate OP_16 OP_CHECKMULTISIG counts 16 (not 20):
+  // 5 * 15_920 + (16 + 4 * 20) * 4 + 1 (P2WPKH) = 79_985 <= 80_000, allowed.
+  let p2sh_accurate = unexecuted_sigops_script(4, true, 0);
+  let accurate_inputs = vec![
+    p2sh_max.clone(),
+    p2sh_max.clone(),
+    p2sh_max.clone(),
+    p2sh_max.clone(),
+    p2sh_max.clone(),
+    p2sh_accurate,
+  ];
+  assert!(matches!(
+    verify_pof_scripts(SEGWIT_ADDRESS, WIF_PRIVATE_KEY, &accurate_inputs, None),
+    Verification::Inconclusive
+  ));
+
+  // Witness v0 P2WSH sigops have weight 1 (not 4):
+  // 5 * 15_920 + 20 * 20 * 1 + 0 (P2TR) = 80_000, allowed.
+  let five_p2sh = vec![
+    p2sh_max.clone(),
+    p2sh_max.clone(),
+    p2sh_max.clone(),
+    p2sh_max.clone(),
+    p2sh_max,
+  ];
+  let p2wsh_400 = unexecuted_sigops_script(20, false, 0);
+  assert!(matches!(
+    verify_pof_scripts(
+      TAPROOT_ADDRESS,
+      WIF_PRIVATE_KEY,
+      &five_p2sh,
+      Some(&p2wsh_400)
+    ),
+    Verification::Inconclusive
+  ));
+
+  // Adding 1 OP_CHECKSIG to the P2WSH input pushes cost to 80_001, rejected.
+  let p2wsh_401 = unexecuted_sigops_script(20, false, 1);
+  assert!(matches!(
+    verify_pof_scripts(
+      TAPROOT_ADDRESS,
+      WIF_PRIVATE_KEY,
+      &five_p2sh,
+      Some(&p2wsh_401)
+    ),
+    Verification::Invalid(Error::ToSignInvalid)
+  ));
+}
