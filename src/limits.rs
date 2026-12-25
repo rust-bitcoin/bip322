@@ -13,6 +13,18 @@ pub(crate) const MAX_SCRIPT_SIZE: usize = 10_000;
 /// Bitcoin Core's `MAX_OPS_PER_SCRIPT`.
 pub(crate) const MAX_OPS_PER_SCRIPT: usize = 201;
 
+/// Maximum transaction signature operation cost, Bitcoin Core's
+/// `MAX_BLOCK_SIGOPS_COST`.
+pub(crate) const MAX_BLOCK_SIGOPS_COST: usize = 80_000;
+
+/// Legacy and P2SH sigops are weighted by `WITNESS_SCALE_FACTOR`, while
+/// witness v0 sigops have weight 1 (BIP-141).
+pub(crate) const WITNESS_SCALE_FACTOR: usize = 4;
+
+/// Inaccurate sigop count for `OP_CHECKMULTISIG(VERIFY)`, Bitcoin Core's
+/// `MAX_PUBKEYS_PER_MULTISIG`.
+pub(crate) const MAX_PUBKEYS_PER_MULTISIG: usize = 20;
+
 /// Maximum size of an encoded transaction or witness. Anything larger
 /// exceeds the consensus weight limit on its own.
 pub(crate) const MAX_ENCODING_SIZE: usize = 4_000_000;

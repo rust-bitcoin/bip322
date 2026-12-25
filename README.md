@@ -30,6 +30,13 @@ are not supported by the PSBT creator, signer, or finalizer roles. Taproot
 script-path PSBT signing and finalization are not supported; only key-path
 spends are.
 
+## Proof of Funds
+
+Offline proof-of-funds verification checks cryptographic validity against the
+UTXO data embedded in the PSBT. Callers must independently confirm on-chain
+that every proven outpoint (`unsigned_tx.input[1..]`) exists, is unspent, and
+matches the claimed `scriptPubKey` and `value`.
+
 ## Network
 
 A BIP-322 proof binds the `scriptPubKey`, not the network. The same proof can
