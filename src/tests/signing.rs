@@ -408,6 +408,11 @@ fn create_to_sign_rejects_invalid_to_spend() {
       bytes[0] = opcodes::all::OP_PUSHNUM_1.to_u8();
       tx.input[0].script_sig = ScriptBuf::from_bytes(bytes);
     }),
+    ("wrong script_sig push opcode", |tx| {
+      let mut bytes = tx.input[0].script_sig.to_bytes();
+      bytes[1] = opcodes::all::OP_PUSHBYTES_31.to_u8();
+      tx.input[0].script_sig = ScriptBuf::from_bytes(bytes);
+    }),
   ];
 
   for (name, mutate) in cases {
@@ -504,7 +509,7 @@ fn p2sh_p2wsh_helper_binds_prevout_and_sets_script_sig() {
 }
 
 #[test]
-fn p2sh_multisig_helper_rejects_mismatched_prevout() {
+fn p2sh_multisig_helper_binds_prevout_and_sets_script_sig() {
   let address = Address::from_str(P2SH_MULTISIG_2OF2_ADDRESS)
     .unwrap()
     .assume_checked();
@@ -540,6 +545,18 @@ fn p2sh_multisig_helper_rejects_mismatched_prevout() {
     ));
     assert!(psbt.inputs[0].final_script_sig.is_none());
   }
+
+  let witness = create_message_signature_p2sh_multisig(
+    &mut psbt,
+    &private_keys,
+    &redeem_script,
+    &to_spend.output[0],
+    0,
+  )
+  .unwrap();
+  assert!(witness.is_empty());
+  assert!(psbt.inputs[0].final_script_sig.is_some());
+  assert_valid(verify_full(&address, "foo", psbt.extract_tx().unwrap()));
 }
 
 #[test]
