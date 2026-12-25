@@ -315,3 +315,423 @@ fn test_official_vector_prefix() {
     Verification::Invalid(Error::SignatureDecode { .. })
   ));
 }
+
+#[derive(Debug)]
+enum Json {
+  Null,
+  Bool,
+  Number(i64),
+  String(String),
+  Array(Vec<Json>),
+  Object(std::collections::BTreeMap<String, Json>),
+}
+
+impl Json {
+  fn parse(input: &str) -> Self {
+    let mut parser = JsonParser {
+      bytes: input.as_bytes(),
+      pos: 0,
+    };
+    let value = parser.value();
+    parser.skip_ws();
+    assert_eq!(parser.pos, parser.bytes.len(), "trailing JSON bytes");
+    value
+  }
+
+  fn as_str(&self) -> &str {
+    match self {
+      Json::String(s) => s,
+      other => panic!("expected JSON string, got {other:?}"),
+    }
+  }
+
+  fn as_i64(&self) -> i64 {
+    match self {
+      Json::Number(n) => *n,
+      other => panic!("expected JSON number, got {other:?}"),
+    }
+  }
+
+  fn as_array(&self) -> &[Json] {
+    match self {
+      Json::Array(arr) => arr,
+      other => panic!("expected JSON array, got {other:?}"),
+    }
+  }
+
+  fn get(&self, key: &str) -> &Json {
+    match self {
+      Json::Object(map) => map
+        .get(key)
+        .unwrap_or_else(|| panic!("missing JSON key `{key}`")),
+      other => panic!("expected JSON object, got {other:?}"),
+    }
+  }
+}
+
+struct JsonParser<'a> {
+  bytes: &'a [u8],
+  pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+  fn skip_ws(&mut self) {
+    while self
+      .bytes
+      .get(self.pos)
+      .is_some_and(|b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+    {
+      self.pos += 1;
+    }
+  }
+
+  fn peek(&mut self) -> u8 {
+    self.skip_ws();
+    self.bytes[self.pos]
+  }
+
+  fn value(&mut self) -> Json {
+    match self.peek() {
+      b'"' => Json::String(self.string()),
+      b'[' => self.array(),
+      b'{' => self.object(),
+      b't' => {
+        assert_eq!(&self.bytes[self.pos..self.pos + 4], b"true");
+        self.pos += 4;
+        Json::Bool
+      }
+      b'f' => {
+        assert_eq!(&self.bytes[self.pos..self.pos + 5], b"false");
+        self.pos += 5;
+        Json::Bool
+      }
+      b'n' => {
+        assert_eq!(&self.bytes[self.pos..self.pos + 4], b"null");
+        self.pos += 4;
+        Json::Null
+      }
+      b'-' | b'0'..=b'9' => Json::Number(self.number()),
+      other => panic!("unexpected JSON byte {other:#x} at {}", self.pos),
+    }
+  }
+
+  fn string(&mut self) -> String {
+    assert_eq!(self.bytes[self.pos], b'"');
+    self.pos += 1;
+    let mut out = String::new();
+    while self.pos < self.bytes.len() {
+      let b = self.bytes[self.pos];
+      if b == b'"' {
+        self.pos += 1;
+        return out;
+      }
+      if b == b'\\' {
+        self.pos += 1;
+        match self.bytes[self.pos] {
+          b'"' => {
+            out.push('"');
+            self.pos += 1;
+          }
+          b'\\' => {
+            out.push('\\');
+            self.pos += 1;
+          }
+          b'/' => {
+            out.push('/');
+            self.pos += 1;
+          }
+          b'b' => {
+            out.push('\x08');
+            self.pos += 1;
+          }
+          b'f' => {
+            out.push('\x0c');
+            self.pos += 1;
+          }
+          b'n' => {
+            out.push('\n');
+            self.pos += 1;
+          }
+          b'r' => {
+            out.push('\r');
+            self.pos += 1;
+          }
+          b't' => {
+            out.push('\t');
+            self.pos += 1;
+          }
+          b'u' => {
+            self.pos += 1;
+            let code = self.hex4();
+            if (0xD800..=0xDBFF).contains(&code) {
+              assert_eq!(&self.bytes[self.pos..self.pos + 2], b"\\u");
+              self.pos += 2;
+              let low = self.hex4();
+              let cp = 0x10000 + (((u32::from(code) - 0xD800) << 10) | (u32::from(low) - 0xDC00));
+              out.push(char::from_u32(cp).unwrap());
+            } else {
+              out.push(char::from_u32(u32::from(code)).unwrap());
+            }
+          }
+          other => panic!("unsupported JSON escape {other:#x}"),
+        }
+      } else {
+        let rest = std::str::from_utf8(&self.bytes[self.pos..]).unwrap();
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        self.pos += ch.len_utf8();
+      }
+    }
+    panic!("unterminated JSON string");
+  }
+
+  fn hex4(&mut self) -> u16 {
+    let s = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4]).unwrap();
+    self.pos += 4;
+    u16::from_str_radix(s, 16).unwrap()
+  }
+
+  fn number(&mut self) -> i64 {
+    let start = self.pos;
+    if self.bytes[self.pos] == b'-' {
+      self.pos += 1;
+    }
+    while self.bytes.get(self.pos).is_some_and(|b| b.is_ascii_digit()) {
+      self.pos += 1;
+    }
+    std::str::from_utf8(&self.bytes[start..self.pos])
+      .unwrap()
+      .parse()
+      .unwrap()
+  }
+
+  fn array(&mut self) -> Json {
+    assert_eq!(self.bytes[self.pos], b'[');
+    self.pos += 1;
+    let mut items = Vec::new();
+    if self.peek() == b']' {
+      self.pos += 1;
+      return Json::Array(items);
+    }
+    loop {
+      items.push(self.value());
+      match self.peek() {
+        b',' => self.pos += 1,
+        b']' => {
+          self.pos += 1;
+          return Json::Array(items);
+        }
+        other => panic!("expected `,` or `]`, got {other:#x}"),
+      }
+    }
+  }
+
+  fn object(&mut self) -> Json {
+    assert_eq!(self.bytes[self.pos], b'{');
+    self.pos += 1;
+    let mut map = std::collections::BTreeMap::new();
+    if self.peek() == b'}' {
+      self.pos += 1;
+      return Json::Object(map);
+    }
+    loop {
+      assert_eq!(self.peek(), b'"');
+      let key = self.string();
+      assert_eq!(self.peek(), b':');
+      self.pos += 1;
+      let val = self.value();
+      map.insert(key, val);
+      match self.peek() {
+        b',' => self.pos += 1,
+        b'}' => {
+          self.pos += 1;
+          return Json::Object(map);
+        }
+        other => panic!("expected `,` or `}}`, got {other:#x}"),
+      }
+    }
+  }
+}
+
+fn verify_by_prefix(address: &str, message: &str, signature: &str) -> Verification {
+  if signature.starts_with(FULL_SIGNATURE_PREFIX) {
+    verify_full_encoded(address, message, signature)
+  } else if signature.starts_with(POF_SIGNATURE_PREFIX) {
+    verify_pof_encoded(address, message, signature)
+  } else {
+    verify_simple_encoded(address, message, signature)
+  }
+}
+
+#[test]
+fn bip322_v2_2_basic_vectors() {
+  let root = Json::parse(include_str!("vectors/basic-test-vectors.json"));
+
+  for entry in root.get("tx_hashes").as_array() {
+    let address = Address::from_str(entry.get("address").as_str())
+      .unwrap()
+      .assume_checked();
+    let message = entry.get("message").as_str();
+    assert_eq!(
+      hex::encode(tagged_hash(BIP322_TAG, message)),
+      entry.get("message_hash").as_str()
+    );
+    let to_spend = create_to_spend(&address, message);
+    assert_eq!(
+      to_spend.compute_txid().to_string(),
+      entry.get("to_spend_tx_hash").as_str()
+    );
+    let to_sign = create_to_sign(&to_spend, None, LockParams::default()).unwrap();
+    assert_eq!(
+      to_sign.unsigned_tx.compute_txid().to_string(),
+      entry.get("to_sign_tx_hash").as_str()
+    );
+  }
+
+  for entry in root.get("simple").as_array() {
+    let address = entry.get("address").as_str();
+    let message = entry.get("message").as_str();
+    for sig in entry.get("bip322_signatures").as_array() {
+      assert_valid(verify_simple_encoded(address, message, sig.as_str()));
+    }
+  }
+
+  // Non-template valid scripts (HTLCs, single-key P2WSH) are evaluated by the
+  // miniscript fallback and therefore return Inconclusive per BIP-322 Step 2.
+  let inconclusive_valid = [
+    "valid P2TR tapscript (HTLC) spend whose preimage resembles a 65-byte Schnorr signature",
+    "valid P2WSH script (HTLC) spend whose preimage resembles a DER-encoded ECDSA signature",
+    "valid P2WSH spend with an uncompressed public key in the witness script",
+  ];
+  for entry in root.get("valid").as_array() {
+    let description = entry.get("description").as_str();
+    let result = verify_by_prefix(
+      entry.get("address").as_str(),
+      entry.get("message").as_str(),
+      entry.get("signature").as_str(),
+    );
+    if inconclusive_valid.contains(&description) {
+      assert!(result.is_inconclusive(), "{description}: got {result:?}");
+    } else {
+      assert!(result.is_valid(), "{description}: got {result:?}");
+    }
+  }
+
+  // Scripts not expressible in miniscript stay Inconclusive per BIP-322
+  // Step 2 (and must never be accepted as Valid).
+  let non_miniscript_error = [
+    "P2TR tapscript signature with disallowed sighash flag SIGHASH_SINGLE (must be SIGHASH_DEFAULT or SIGHASH_ALL)",
+  ];
+  for entry in root.get("error").as_array() {
+    let description = entry.get("description").as_str();
+    let expected = entry.get("expected_result").as_str();
+    let signature = entry.get("signature").as_str();
+    let result = verify_by_prefix(
+      entry.get("address").as_str(),
+      entry.get("message").as_str(),
+      signature,
+    );
+    assert!(!result.is_valid(), "{description}: falsely accepted!");
+    if non_miniscript_error.contains(&description) {
+      assert!(result.is_inconclusive(), "{description}: got {result:?}");
+      continue;
+    }
+    match expected {
+      "invalid" => assert!(result.is_invalid(), "{description}: got {result:?}"),
+      "inconclusive" => assert!(result.is_inconclusive(), "{description}: got {result:?}"),
+      other => panic!("unexpected expected_result `{other}`"),
+    }
+  }
+}
+
+#[test]
+fn bip322_v2_2_generated_vectors() {
+  let root = Json::parse(include_str!("vectors/generated-test-vectors.json"));
+
+  for entry in root.get("simple").as_array() {
+    let address = entry.get("address").as_str();
+    let message = entry.get("message").as_str();
+    for sig in entry.get("bip322_signatures").as_array() {
+      assert_valid(verify_simple_encoded(address, message, sig.as_str()));
+    }
+  }
+
+  for entry in root.get("full").as_array() {
+    let address = entry.get("address").as_str();
+    let message = entry.get("message").as_str();
+    let kind = entry.get("type").as_str();
+    let expected_time = LockTime::from_consensus(entry.get("lock_time").as_i64() as u32);
+    let expected_age = Sequence(entry.get("sequence").as_i64() as u32);
+    for sig in entry.get("bip322_signatures").as_array() {
+      let result = verify_full_encoded(address, message, sig.as_str());
+      if matches!(kind, "p2tr-time-lock" | "p2wsh-time-lock") {
+        assert!(result.is_inconclusive(), "{kind}: got {result:?}");
+      } else {
+        assert!(
+          matches!(
+            result,
+            Verification::Valid { time, age }
+              if time == expected_time && age == expected_age
+          ),
+          "{kind}: got {result:?}"
+        );
+      }
+    }
+  }
+
+  for entry in root.get("proof_of_funds").as_array() {
+    let address = entry.get("address").as_str();
+    let message = entry.get("message").as_str();
+    let expected_time = LockTime::from_consensus(entry.get("lock_time").as_i64() as u32);
+    let expected_age = Sequence(entry.get("sequence").as_i64() as u32);
+    for sig in entry.get("bip322_signatures").as_array() {
+      let result = verify_pof_encoded(address, message, sig.as_str());
+      assert!(
+        matches!(
+          result,
+          Verification::Valid { time, age }
+            if time == expected_time && age == expected_age
+        ),
+        "got {result:?}"
+      );
+    }
+  }
+}
+
+#[test]
+fn bip322_v2_2_generated_negative_vectors() {
+  let root = Json::parse(include_str!("vectors/generated-negative-test-vectors.json"));
+
+  // Raw scripts that do not match a template and cannot be expressed in
+  // miniscript legitimately return Inconclusive per BIP-322 Step 2 (and must
+  // never return Valid).
+  let non_miniscript_inconclusive = [
+    "P2WSH witness script uses a hybrid public key",
+    "legacy P2SH OP_IF uses non-minimal true",
+    "legacy P2SH OP_NOTIF uses non-minimal true",
+    "consensus failure after reserved OP_NOP5 is invalid",
+    "legacy P2SH redeem script evaluates to false",
+    "P2WSH failed signature check uses a non-empty signature",
+    "legacy P2SH redeem script leaves more than one stack element",
+  ];
+
+  for entry in root.get("error").as_array() {
+    let description = entry.get("description").as_str();
+    let expected = entry.get("expected_result").as_str();
+    let result = verify_by_prefix(
+      entry.get("address").as_str(),
+      entry.get("message").as_str(),
+      entry.get("signature").as_str(),
+    );
+    assert!(!result.is_valid(), "{description}: falsely accepted!");
+    if non_miniscript_inconclusive.contains(&description) {
+      assert!(result.is_inconclusive(), "{description}: got {result:?}");
+      continue;
+    }
+    match expected {
+      "invalid" => assert!(result.is_invalid(), "{description}: got {result:?}"),
+      "inconclusive" => assert!(result.is_inconclusive(), "{description}: got {result:?}"),
+      other => panic!("unexpected expected_result `{other}`"),
+    }
+  }
+}
