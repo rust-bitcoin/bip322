@@ -9,7 +9,7 @@ publish = false
 [dependencies]
 base64 = "0.23.0"
 bip322 = { path = ".." }
-bitcoin = { version = "0.32.5", features = ["rand-std"] }
+bitcoin = "0.32.5"
 bitcoinkernel = "0.3.2"
 proptest = "1.6"
 rand = "0.9"

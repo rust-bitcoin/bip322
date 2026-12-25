@@ -395,13 +395,14 @@ proptest! {
     let attacker1 = SpendTarget::from_seed(utxo1_type, seed.wrapping_add(333));
     let attacker_ch = SpendTarget::from_seed(challenge_type, seed.wrapping_add(444));
 
-    let (valid_psbt, prevouts) = build_valid_pof(
+    let pof = build_valid_pof(
       &challenge,
       &message,
       &[(utxo1.clone(), amount1), (utxo2.clone(), amount2)],
       locks,
       seed,
     );
+    let (valid_psbt, prevouts) = (pof.psbt, pof.prevouts);
 
     // Baseline: valid PoF passes both bip322 and bitcoinkernel
     let (base_verdict, base_kernel) = check_pof(

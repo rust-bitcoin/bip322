@@ -7,9 +7,7 @@ use bip322::{
   create_to_sign, create_to_spend, verify_full_encoded, verify_pof_encoded, verify_simple_encoded,
   LockParams, Verification, FULL_SIGNATURE_PREFIX, POF_SIGNATURE_PREFIX, SIMPLE_SIGNATURE_PREFIX,
 };
-use bip322_differential::oracle::{
-  assert_differential, assert_soundness, resolve_pof_prevouts, verify_kernel,
-};
+use bip322_differential::oracle::{assert_differential, assert_soundness, resolve_pof_prevouts};
 use bitcoin::consensus::encode;
 use bitcoin::psbt::Psbt;
 use bitcoin::{Address, Transaction, TxOut, Witness};
@@ -283,8 +281,6 @@ fn generated_negative_vectors_vs_bitcoinkernel() {
           entry.description
         );
       }
-      // Double-check verify_kernel directly is consistent with assert_soundness.
-      assert_eq!(kernel, verify_kernel(&tx, &prevouts));
     }
   }
 

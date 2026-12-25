@@ -11,7 +11,7 @@ use bip322::{
 use bip322_differential::generators::{
   arb_amount, arb_ecdsa_spend_type, arb_lock_params, arb_message, arb_spend_type,
   arb_taproot_spend_type, build_custom_taproot_leaf, build_unsigned_to_sign, build_valid_full,
-  build_valid_pof, build_valid_simple, ecdsa_sign_encoded, gen_privkey,
+  build_valid_pof, build_valid_simple, ecdsa_sign_encoded, gen_privkey, push_bytes_non_minimal,
   schnorr_sign_keypair_encoded, sign_input_with_options, SigningOptions, SpendTarget, SpendType,
 };
 use bip322_differential::oracle::{check_full, check_pof, check_simple};
@@ -58,7 +58,7 @@ proptest! {
       // Note: Taproot annex starts with 0x50; if extra_bytes starts with 0x50 on a Taproot
       // witness, it becomes an annex (which fails sig check since it wasn't signed over!).
       let (v, _) = check_full(&target.address, &message, &tx, false, "extra witness item");
-      prop_assert!(!v.is_valid(), "extra witness item accepted: {v:?}");
+      prop_assert!(v.is_invalid(), "extra witness item should be Invalid, got {v:?}");
     }
 
     // 2. Missing witness item (when witness is non-empty)
@@ -321,7 +321,7 @@ proptest! {
       let leaf_versions = [0xc2u8, 0xc4u8, 0xfeu8];
       let version = LeafVersion::from_consensus(leaf_versions[unknown_ver_idx]).unwrap();
       let dummy_leaf = ScriptBuf::from_bytes(vec![0x51]); // OP_1
-      let (address, _, _, cb, _) = build_custom_taproot_leaf(seed, dummy_leaf.clone(), version, 1);
+      let (address, cb) = build_custom_taproot_leaf(seed, dummy_leaf.clone(), version, 1);
       let (_to_spend, mut tx) = build_unsigned_to_sign(&address, &message, locks);
       let mut witness = Witness::new();
       witness.push(dummy_leaf.as_bytes());
@@ -339,7 +339,7 @@ proptest! {
       // Include OP_CODESEPARATOR after OP_SUCCESSx to also test BIP-322 v2.2.0 rule
       // that OP_SUCCESSx bypasses OP_CODESEPARATOR scan.
       let leaf = ScriptBuf::from_bytes(vec![op_successes[op_success_idx], OP_CODESEPARATOR.to_u8()]);
-      let (address, _, _, cb, _) =
+      let (address, cb) =
         build_custom_taproot_leaf(seed.wrapping_add(1), leaf.clone(), LeafVersion::TapScript, 0);
       let (_to_spend, mut tx) = build_unsigned_to_sign(&address, &message, locks);
       let mut witness = Witness::new();
@@ -359,7 +359,7 @@ proptest! {
         .push_slice(unknown_key)
         .push_opcode(OP_CHECKSIG)
         .into_script();
-      let (address, _, _, cb, _) =
+      let (address, cb) =
         build_custom_taproot_leaf(seed.wrapping_add(2), leaf.clone(), LeafVersion::TapScript, 0);
       let (_to_spend, mut tx) = build_unsigned_to_sign(&address, &message, locks);
       let mut witness = Witness::new();
@@ -459,7 +459,7 @@ proptest! {
         .push_x_only_key(&leaf_xonly)
         .push_opcode(OP_CHECKSIG)
         .into_script();
-      let (address, _, _, cb, _) =
+      let (address, cb) =
         build_custom_taproot_leaf(seed, leaf.clone(), LeafVersion::TapScript, 0);
       let (to_spend, mut tx) = build_unsigned_to_sign(&address, &message, locks);
 
@@ -500,7 +500,7 @@ proptest! {
         .push_x_only_key(&leaf_xonly)
         .push_opcode(OP_CHECKSIG)
         .into_script();
-      let (address, _, _, cb, _) =
+      let (address, cb) =
         build_custom_taproot_leaf(seed.wrapping_add(10), leaf.clone(), LeafVersion::TapScript, 0);
       let (to_spend, mut tx) = build_unsigned_to_sign(&address, &message, locks);
 
@@ -654,8 +654,8 @@ proptest! {
 
     // 3. PoF proof with trailing bytes
     let extra = SpendTarget::from_seed(SpendType::P2wpkhCompressed, seed.wrapping_add(55));
-    let (valid_psbt, _) = build_valid_pof(&target, &message, &[(extra, Amount::from_sat(10_000))], locks, seed);
-    let mut pof_bytes = valid_psbt.serialize();
+    let pof = build_valid_pof(&target, &message, &[(extra, Amount::from_sat(10_000))], locks, seed);
+    let mut pof_bytes = pof.psbt.serialize();
     pof_bytes.extend_from_slice(&trailing);
     let pof_enc = format!("{POF_SIGNATURE_PREFIX}{}", general_purpose::STANDARD.encode(&pof_bytes));
     let v_pof = verify_pof_encoded(&addr_str, &message, &pof_enc);
@@ -675,14 +675,15 @@ proptest! {
   ) {
     let challenge = SpendTarget::from_seed(challenge_type, seed);
     let extra = SpendTarget::from_seed(extra_type, seed.wrapping_add(99));
-    let (valid_psbt, prevouts) =
-      build_valid_pof(&challenge, &message, &[(extra.clone(), amount)], locks, seed);
+    let pof = build_valid_pof(&challenge, &message, &[(extra.clone(), amount)], locks, seed);
+    let (valid_psbt, prevouts, funding_txs) = (pof.psbt, pof.prevouts, pof.funding_txs);
 
-    // 1. Conflicting witness_utxo vs non_witness_utxo on input 1
-    if let Some(ref nw_tx) = valid_psbt.inputs[1].non_witness_utxo {
+    // 1. Conflicting witness_utxo vs non_witness_utxo on input 1 (covers both legacy AND segwit!)
+    {
       let mut psbt = valid_psbt.clone();
-      let mut wrong_utxo = nw_tx.output[0].clone();
+      let mut wrong_utxo = prevouts[1].clone();
       wrong_utxo.value = Amount::from_sat(wrong_utxo.value.to_sat().wrapping_add(1));
+      psbt.inputs[1].non_witness_utxo = Some(funding_txs[1].clone());
       psbt.inputs[1].witness_utxo = Some(wrong_utxo);
       let (v, _) = check_pof(&challenge.address, &message, &psbt, &prevouts, false, "PoF conflicting witness_utxo vs non_witness_utxo");
       prop_assert!(v.is_invalid(), "conflicting UTXO fields must be Invalid, got {v:?}");
@@ -769,15 +770,10 @@ proptest! {
   }
 }
 
-/// Also verify unknown witness versions (v2..v16), hybrid ECDSA pubkeys (STRICTENC),
-/// and clean simple-format parity for uncompressed P2WPKH and Taproot script-path.
+/// Unknown witness versions v2..=v16 are anyone-can-spend under VERIFY_ALL
+/// and must return Inconclusive in bip322 (never Valid, never Invalid).
 #[test]
-fn unknown_witness_versions_and_hybrid_pubkeys() {
-  let secp = Secp256k1::new();
-  let mut rng = StdRng::seed_from_u64(0xCAFE_BABE);
-
-  // 1. Unknown witness versions v2..=v16: anyone-can-spend under VERIFY_ALL,
-  //    MUST return Inconclusive in bip322 (never Valid, never Invalid).
+fn unknown_witness_versions_are_inconclusive() {
   for ver_num in 2u8..=16u8 {
     let ver = WitnessVersion::try_from(ver_num).unwrap();
     let program = WitnessProgram::new(ver, &[0x42u8; 20]).unwrap();
@@ -811,9 +807,14 @@ fn unknown_witness_versions_and_hybrid_pubkeys() {
     assert!(k_smp.is_ok());
     assert!(v_smp.is_inconclusive());
   }
+}
 
-  // 2. Hybrid ECDSA public keys (0x06 / 0x07): accepted by bitcoinkernel VERIFY_ALL
-  //    (which omits STRICTENC), MUST be rejected as Invalid by bip322!
+/// Hybrid ECDSA public keys (0x06 / 0x07): accepted by bitcoinkernel VERIFY_ALL
+/// (which omits STRICTENC), must be rejected as Invalid by bip322.
+#[test]
+fn hybrid_ecdsa_pubkeys_rejected() {
+  let secp = Secp256k1::new();
+  let mut rng = StdRng::seed_from_u64(0xCAFE_BABE);
   let privkey = gen_privkey(&mut rng, false);
   let mut hybrid_bytes = privkey.inner.public_key(&secp).serialize_uncompressed();
   hybrid_bytes[0] = if hybrid_bytes[64] & 1 == 0 {
@@ -873,10 +874,7 @@ fn unknown_witness_versions_and_hybrid_pubkeys() {
       .unwrap();
     let msg = Message::from_digest(sighash.to_byte_array());
     let sig = ecdsa_sign_encoded(&secp, &msg, &privkey.inner, EcdsaSighashType::All, false);
-    let mut w = Witness::new();
-    w.push(sig);
-    w.push(hybrid_bytes);
-    tx.input[0].witness = w;
+    tx.input[0].witness = Witness::from_slice(&[sig, hybrid_bytes.to_vec()]);
 
     let (v, kernel) = check_full(
       &address,
@@ -894,8 +892,11 @@ fn unknown_witness_versions_and_hybrid_pubkeys() {
       "bip322 must reject hybrid P2WPKH pubkey, got {v:?}"
     );
   }
+}
 
-  // 3. Simple-format parity for uncompressed P2WPKH and Taproot script-path
+/// Simple-format parity for uncompressed P2WPKH and Taproot script-path.
+#[test]
+fn simple_format_parity_uncompressed_and_tapscript() {
   for spend_type in [
     SpendType::P2wpkhUncompressed,
     SpendType::P2trScriptPath { sibling_leaves: 2 },
@@ -915,25 +916,25 @@ fn unknown_witness_versions_and_hybrid_pubkeys() {
     );
     assert!(v.is_valid(), "bip322 failed for {spend_type:?}: {v:?}");
   }
+}
 
-  // 4. Regression: OP_CSV with negative nVersion (-1 == 0xFFFF_FFFFu32 >= 2 in Bitcoin Core)
-  //    passes bitcoinkernel and must return Inconclusive (not Invalid).
+/// Non-minimal pushes (`OP_PUSHDATA1`) inside P2WSH `witness_script` and Tapscript leaves:
+/// accepted by bitcoinkernel VERIFY_ALL (without MINIMALDATA), must be Invalid in bip322.
+#[test]
+fn non_minimal_push_in_witness_script_and_tapscript() {
+  let secp = Secp256k1::new();
+  let mut rng = StdRng::seed_from_u64(0x1234_5678);
+  let privkey = gen_privkey(&mut rng, true);
+  let pubkey = privkey.public_key(&secp);
+
+  // 1. P2WSH `<non-minimal OP_PUSHDATA1 pk> OP_CHECKSIG`
   {
-    let privkey = gen_privkey(&mut rng, true);
-    let pubkey = privkey.public_key(&secp);
-    let witness_script = Builder::new()
-      .push_key(&pubkey)
-      .push_opcode(OP_CHECKSIGVERIFY)
-      .push_int(1)
-      .push_opcode(OP_CSV)
-      .into_script();
+    let mut raw = push_bytes_non_minimal(&pubkey.to_bytes());
+    raw.push(OP_CHECKSIG.to_u8());
+    let witness_script = ScriptBuf::from_bytes(raw);
     let address = Address::p2wsh(&witness_script, Network::Bitcoin);
-    let locks = bip322::LockParams {
-      lock_time: LockTime::ZERO,
-      sequence: Sequence(10),
-    };
-    let (to_spend, mut tx) = build_unsigned_to_sign(&address, "csv negative version", locks);
-    tx.version = Version(-1);
+    let (to_spend, mut tx) =
+      build_unsigned_to_sign(&address, "non-minimal p2wsh", bip322::LockParams::default());
     let mut cache = SighashCache::new(&tx);
     let sighash = cache
       .p2wsh_signature_hash(
@@ -949,61 +950,157 @@ fn unknown_witness_versions_and_hybrid_pubkeys() {
 
     let (v, kernel) = check_full(
       &address,
-      "csv negative version",
+      "non-minimal p2wsh",
       &tx,
-      true,
-      "P2WSH OP_CSV with negative Version(-1)",
+      false,
+      "non-minimal push in P2WSH witness_script",
     );
     assert!(
       kernel.is_ok(),
-      "kernel rejected Version(-1) OP_CSV: {kernel:?}"
+      "kernel should accept non-minimal P2WSH push under VERIFY_ALL: {kernel:?}"
     );
     assert!(
-      v.is_inconclusive(),
-      "Version(-1) OP_CSV must be Inconclusive, got {v:?}"
+      v.is_invalid(),
+      "bip322 must reject non-minimal P2WSH push, got {v:?}"
     );
   }
 
-  // 5. Regression: Tapscript `pkh(H)` with a 33-byte unknown BIP-342 public key type
-  //    passes bitcoinkernel and must return Inconclusive (not Invalid).
+  // 2. Tapscript `<non-minimal OP_PUSHDATA1 xonly_pk> OP_CHECKSIG`
   {
-    let unknown_key = [0x02u8; 33];
-    let pkh = PubkeyHash::hash(&unknown_key);
-    let leaf = Builder::new()
-      .push_opcode(OP_DUP)
-      .push_opcode(OP_HASH160)
-      .push_slice(pkh)
-      .push_opcode(OP_EQUALVERIFY)
-      .push_opcode(OP_CHECKSIG)
-      .into_script();
-    let (address, _, _, cb, _) =
-      build_custom_taproot_leaf(99, leaf.clone(), LeafVersion::TapScript, 0);
-    let (_to_spend, mut tx) = build_unsigned_to_sign(
+    let kp = Keypair::from_secret_key(&secp, &privkey.inner);
+    let (xonly, _) = XOnlyPublicKey::from_keypair(&kp);
+    let mut raw = push_bytes_non_minimal(&xonly.serialize());
+    raw.push(OP_CHECKSIG.to_u8());
+    let leaf = ScriptBuf::from_bytes(raw);
+    let (address, cb) = build_custom_taproot_leaf(55, leaf.clone(), LeafVersion::TapScript, 0);
+    let (to_spend, mut tx) = build_unsigned_to_sign(
       &address,
-      "tapscript pkh unknown key",
+      "non-minimal tapscript",
       bip322::LockParams::default(),
     );
-    tx.input[0].witness = Witness::from_slice(&[
-      vec![0x01u8; 64],
-      unknown_key.to_vec(),
-      leaf.to_bytes(),
-      cb.serialize(),
-    ]);
+    let leaf_hash = TapLeafHash::from_script(&leaf, LeafVersion::TapScript);
+    let mut cache = SighashCache::new(&tx);
+    let sighash = cache
+      .taproot_signature_hash(
+        0,
+        &Prevouts::All(&to_spend.output),
+        None,
+        Some((leaf_hash, 0xFFFF_FFFF)),
+        TapSighashType::Default,
+      )
+      .unwrap();
+    let msg = Message::from_digest(sighash.to_byte_array());
+    let sig = schnorr_sign_keypair_encoded(&secp, &msg, &kp, TapSighashType::Default, false);
+    tx.input[0].witness = Witness::from_slice(&[sig, leaf.to_bytes(), cb.serialize()]);
 
     let (v, kernel) = check_full(
       &address,
-      "tapscript pkh unknown key",
+      "non-minimal tapscript",
       &tx,
-      true,
-      "Tapscript pkh with 33-byte unknown BIP-342 key",
+      false,
+      "non-minimal push in Tapscript leaf",
     );
     assert!(
       kernel.is_ok(),
-      "kernel rejected Tapscript pkh unknown key: {kernel:?}"
+      "kernel should accept non-minimal Tapscript push under VERIFY_ALL: {kernel:?}"
     );
     assert!(
-      v.is_inconclusive(),
-      "Tapscript pkh unknown key must be Inconclusive, got {v:?}"
+      v.is_invalid(),
+      "bip322 must reject non-minimal Tapscript push, got {v:?}"
     );
   }
+}
+
+/// Regression: OP_CSV with negative nVersion (`-1` == `0xFFFF_FFFFu32 >= 2` in Bitcoin Core)
+/// passes bitcoinkernel and must return Inconclusive (not Invalid).
+#[test]
+fn csv_negative_version_is_inconclusive() {
+  let secp = Secp256k1::new();
+  let mut rng = StdRng::seed_from_u64(0xDEAD_BEEF);
+  let privkey = gen_privkey(&mut rng, true);
+  let pubkey = privkey.public_key(&secp);
+  let witness_script = Builder::new()
+    .push_key(&pubkey)
+    .push_opcode(OP_CHECKSIGVERIFY)
+    .push_int(1)
+    .push_opcode(OP_CSV)
+    .into_script();
+  let address = Address::p2wsh(&witness_script, Network::Bitcoin);
+  let locks = bip322::LockParams {
+    lock_time: LockTime::ZERO,
+    sequence: Sequence(10),
+  };
+  let (to_spend, mut tx) = build_unsigned_to_sign(&address, "csv negative version", locks);
+  tx.version = Version(-1);
+  let mut cache = SighashCache::new(&tx);
+  let sighash = cache
+    .p2wsh_signature_hash(
+      0,
+      &witness_script,
+      to_spend.output[0].value,
+      EcdsaSighashType::All,
+    )
+    .unwrap();
+  let msg = Message::from_digest(sighash.to_byte_array());
+  let sig = ecdsa_sign_encoded(&secp, &msg, &privkey.inner, EcdsaSighashType::All, false);
+  tx.input[0].witness = Witness::from_slice(&[sig, witness_script.to_bytes()]);
+
+  let (v, kernel) = check_full(
+    &address,
+    "csv negative version",
+    &tx,
+    true,
+    "P2WSH OP_CSV with negative Version(-1)",
+  );
+  assert!(
+    kernel.is_ok(),
+    "kernel rejected Version(-1) OP_CSV: {kernel:?}"
+  );
+  assert!(
+    v.is_inconclusive(),
+    "Version(-1) OP_CSV must be Inconclusive, got {v:?}"
+  );
+}
+
+/// Regression: Tapscript `pkh(H)` with a 33-byte unknown BIP-342 public key type
+/// passes bitcoinkernel and must return Inconclusive (not Invalid).
+#[test]
+fn tapscript_pkh_unknown_bip342_key_is_inconclusive() {
+  let unknown_key = [0x02u8; 33];
+  let pkh = PubkeyHash::hash(&unknown_key);
+  let leaf = Builder::new()
+    .push_opcode(OP_DUP)
+    .push_opcode(OP_HASH160)
+    .push_slice(pkh)
+    .push_opcode(OP_EQUALVERIFY)
+    .push_opcode(OP_CHECKSIG)
+    .into_script();
+  let (address, cb) = build_custom_taproot_leaf(99, leaf.clone(), LeafVersion::TapScript, 0);
+  let (_to_spend, mut tx) = build_unsigned_to_sign(
+    &address,
+    "tapscript pkh unknown key",
+    bip322::LockParams::default(),
+  );
+  tx.input[0].witness = Witness::from_slice(&[
+    vec![0x01u8; 64],
+    unknown_key.to_vec(),
+    leaf.to_bytes(),
+    cb.serialize(),
+  ]);
+
+  let (v, kernel) = check_full(
+    &address,
+    "tapscript pkh unknown key",
+    &tx,
+    true,
+    "Tapscript pkh with 33-byte unknown BIP-342 key",
+  );
+  assert!(
+    kernel.is_ok(),
+    "kernel rejected Tapscript pkh unknown key: {kernel:?}"
+  );
+  assert!(
+    v.is_inconclusive(),
+    "Tapscript pkh unknown key must be Inconclusive, got {v:?}"
+  );
 }

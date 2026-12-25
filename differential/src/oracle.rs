@@ -341,33 +341,23 @@ pub fn resolve_pof_prevouts(address: &Address, message: &str, psbt: &Psbt) -> Op
     prev_txs.insert(tx.compute_txid(), tx);
   }
 
-  for (idx, (txin, psbt_in)) in psbt
-    .unsigned_tx
-    .input
-    .iter()
-    .zip(&psbt.inputs)
-    .enumerate()
-    .skip(1)
-  {
+  for (txin, psbt_in) in psbt.unsigned_tx.input.iter().zip(&psbt.inputs).skip(1) {
     if let Some(tx) = &psbt_in.non_witness_utxo {
       prev_txs.insert(tx.compute_txid(), tx);
     }
 
     let utxo = if let Some(witness_utxo) = &psbt_in.witness_utxo {
       witness_utxo.clone()
-    } else if let Some(prev_tx) = psbt_in
-      .non_witness_utxo
-      .as_ref()
-      .filter(|tx| tx.compute_txid() == txin.previous_output.txid)
-      .or_else(|| prev_txs.get(&txin.previous_output.txid).copied())
-    {
+    } else {
+      let prev_tx = psbt_in
+        .non_witness_utxo
+        .as_ref()
+        .filter(|tx| tx.compute_txid() == txin.previous_output.txid)
+        .or_else(|| prev_txs.get(&txin.previous_output.txid).copied())?;
       prev_tx
         .output
         .get(txin.previous_output.vout as usize)?
         .clone()
-    } else {
-      let _ = idx;
-      return None;
     };
     resolved.push(utxo);
   }

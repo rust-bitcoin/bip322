@@ -11,7 +11,7 @@ use bitcoin::key::{Keypair, Secp256k1, TapTweak, TweakedKeypair};
 use bitcoin::opcodes::all::{OP_CHECKMULTISIG, OP_CHECKSIG, OP_PUSHDATA1, OP_RETURN};
 use bitcoin::psbt::Psbt;
 use bitcoin::script::{Builder, PushBytesBuf};
-use bitcoin::secp256k1::{ecdsa, Message, SecretKey, XOnlyPublicKey};
+use bitcoin::secp256k1::{constants::CURVE_ORDER, ecdsa, Message, SecretKey, XOnlyPublicKey};
 use bitcoin::sighash::{Annex, EcdsaSighashType, Prevouts, SighashCache, TapSighashType};
 use bitcoin::taproot::{ControlBlock, LeafVersion, TapLeafHash, TaprootBuilder, TaprootSpendInfo};
 use bitcoin::transaction::Version;
@@ -22,12 +22,6 @@ use bitcoin::{
 use proptest::prelude::*;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
-
-/// secp256k1 group order `N` in big-endian bytes, used to construct valid high-S ECDSA signatures.
-const SECP256K1_ORDER: [u8; 32] = [
-  0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFE,
-  0xBA, 0xAE, 0xDC, 0xE6, 0xAF, 0x48, 0xA0, 0x3B, 0xBF, 0xD2, 0x5E, 0x8C, 0xD0, 0x36, 0x41, 0x41,
-];
 
 /// All spend types supported by the differential test suite.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,29 +53,6 @@ impl SpendType {
     )
   }
 
-  pub fn is_ecdsa(self) -> bool {
-    !matches!(
-      self,
-      SpendType::P2trKeyPath | SpendType::P2trScriptPath { .. }
-    )
-  }
-
-  pub fn is_taproot(self) -> bool {
-    matches!(
-      self,
-      SpendType::P2trKeyPath | SpendType::P2trScriptPath { .. }
-    )
-  }
-
-  pub fn is_multisig(self) -> bool {
-    matches!(
-      self,
-      SpendType::P2shMultisig { .. }
-        | SpendType::P2wshMultisig { .. }
-        | SpendType::P2shP2wshMultisig { .. }
-    )
-  }
-
   pub fn threshold(self) -> u8 {
     match self {
       SpendType::P2shMultisig { m, .. }
@@ -100,7 +71,6 @@ pub struct TaprootScriptInfo {
   pub leaf_script: ScriptBuf,
   pub leaf_version: LeafVersion,
   pub control_block: ControlBlock,
-  pub spend_info: TaprootSpendInfo,
 }
 
 /// A concrete address / scriptPubKey together with the real private keys and scripts
@@ -287,7 +257,6 @@ impl SpendTarget {
             leaf_script,
             leaf_version: LeafVersion::TapScript,
             control_block,
-            spend_info,
           }),
         }
       }
@@ -312,8 +281,6 @@ pub struct SigningOptions {
   pub explicit_tap_default: bool,
   /// Optional Taproot annex bytes (must start with `0x50` per BIP-341).
   pub annex: Option<Vec<u8>>,
-  /// Optional `codesep_pos` for BIP-342 tapscript sighash.
-  pub codesep_pos: u32,
   /// When true, encodes the first scriptSig push with non-minimal `OP_PUSHDATA1`.
   pub non_minimal_push: bool,
 }
@@ -326,7 +293,6 @@ impl Default for SigningOptions {
       high_s: false,
       explicit_tap_default: false,
       annex: None,
-      codesep_pos: 0xFFFF_FFFF,
       non_minimal_push: false,
     }
   }
@@ -409,20 +375,18 @@ fn balanced_depths(count: usize) -> Vec<u8> {
 }
 
 /// Builds a custom Taproot target with an arbitrary leaf script and leaf version,
-/// returning `(address, script_pubkey, spend_info, control_block, leaf_keypair)`.
+/// returning `(address, control_block)`.
 pub fn build_custom_taproot_leaf(
   seed: u64,
   leaf_script: ScriptBuf,
   leaf_version: LeafVersion,
   sibling_leaves: u8,
-) -> (Address, ScriptBuf, TaprootSpendInfo, ControlBlock, Keypair) {
+) -> (Address, ControlBlock) {
   let secp = Secp256k1::new();
   let mut rng = StdRng::seed_from_u64(seed);
   let internal_priv = gen_privkey(&mut rng, true);
   let internal_kp = Keypair::from_secret_key(&secp, &internal_priv.inner);
   let (internal_xonly, _) = XOnlyPublicKey::from_keypair(&internal_kp);
-  let leaf_priv = gen_privkey(&mut rng, true);
-  let leaf_kp = Keypair::from_secret_key(&secp, &leaf_priv.inner);
 
   let spend_info = build_taproot_tree(
     &secp,
@@ -437,7 +401,7 @@ pub fn build_custom_taproot_leaf(
     .expect("leaf present in tree");
   let script_pubkey = ScriptBuf::new_p2tr_tweaked(spend_info.output_key());
   let address = Address::from_script(&script_pubkey, Network::Bitcoin).unwrap();
-  (address, script_pubkey, spend_info, control_block, leaf_kp)
+  (address, control_block)
 }
 
 /// Produces a strict DER-encoded ECDSA signature with appended sighash byte.
@@ -467,7 +431,7 @@ pub fn make_high_s_der(sig: &ecdsa::Signature) -> Vec<u8> {
   r.copy_from_slice(&compact[..32]);
   s.copy_from_slice(&compact[32..]);
 
-  let high_s = sub_be256(&SECP256K1_ORDER, &s);
+  let high_s = sub_be256(&CURVE_ORDER, &s);
   let r_der = encode_der_int(&r);
   let s_der = encode_der_int(&high_s);
 
@@ -761,7 +725,7 @@ pub fn sign_input_with_custom_keys(
           input_index,
           &Prevouts::All(prevouts),
           annex,
-          Some((leaf_hash, opts.codesep_pos)),
+          Some((leaf_hash, 0xFFFF_FFFF)),
           opts.tap_sighash,
         )
         .expect("taproot scriptpath sighash");
@@ -838,20 +802,30 @@ pub fn build_valid_simple(target: &SpendTarget, message: &str) -> Witness {
   tx.input[0].witness.clone()
 }
 
-/// Builds a genuinely valid multi-input Proof-of-Funds PSBT along with its resolved prevouts.
+/// A valid multi-input Proof-of-Funds PSBT together with its resolved prevouts and
+/// funding transactions (one per input: `to_spend` at index 0, funding tx at `1..`).
+#[derive(Debug, Clone)]
+pub struct ValidPof {
+  pub psbt: Psbt,
+  pub prevouts: Vec<TxOut>,
+  pub funding_txs: Vec<Transaction>,
+}
+
+/// Builds a genuinely valid multi-input Proof-of-Funds PSBT along with its resolved prevouts
+/// and underlying funding transactions.
 pub fn build_valid_pof(
   challenge: &SpendTarget,
   message: &str,
   extra_targets: &[(SpendTarget, Amount)],
   locks: LockParams,
   seed: u64,
-) -> (Psbt, Vec<TxOut>) {
+) -> ValidPof {
   assert!(!extra_targets.is_empty(), "PoF needs at least 1 extra UTXO");
   let to_spend = create_to_spend(&challenge.address, message);
 
   let mut inputs = Vec::with_capacity(1 + extra_targets.len());
   let mut prevouts = Vec::with_capacity(1 + extra_targets.len());
-  let mut funding_txs: Vec<Option<Transaction>> = Vec::with_capacity(1 + extra_targets.len());
+  let mut funding_txs = Vec::with_capacity(1 + extra_targets.len());
 
   inputs.push(TxIn {
     previous_output: OutPoint {
@@ -863,15 +837,11 @@ pub fn build_valid_pof(
     witness: Witness::new(),
   });
   prevouts.push(to_spend.output[0].clone());
-  funding_txs.push(if challenge.spend_type.is_witness() {
-    None
-  } else {
-    Some(to_spend.clone())
-  });
+  funding_txs.push(to_spend.clone());
 
   for (idx, (target, amount)) in extra_targets.iter().enumerate() {
     // Build a unique funding transaction for every extra UTXO so outpoints are never duplicated
-    // and legacy inputs have a real matching `non_witness_utxo`.
+    // and every input has a real matching funding transaction.
     let funding_tx = Transaction {
       version: Version(2),
       lock_time: LockTime::from_height((seed as u32 % 500_000) + idx as u32 + 1).unwrap(),
@@ -900,7 +870,7 @@ pub fn build_valid_pof(
       witness: Witness::new(),
     });
     prevouts.push(funding_tx.output[0].clone());
-    funding_txs.push(Some(funding_tx));
+    funding_txs.push(funding_tx);
   }
 
   let unsigned_tx = Transaction {
@@ -948,7 +918,7 @@ pub fn build_valid_pof(
     if target.spend_type.is_witness() {
       psbt.inputs[i].witness_utxo = Some(prevouts[i].clone());
     } else {
-      psbt.inputs[i].non_witness_utxo = funding_txs[i].clone();
+      psbt.inputs[i].non_witness_utxo = Some(funding_txs[i].clone());
     }
     if !signed_tx.input[i].script_sig.is_empty() {
       psbt.inputs[i].final_script_sig = Some(signed_tx.input[i].script_sig.clone());
@@ -958,7 +928,11 @@ pub fn build_valid_pof(
     }
   }
 
-  (psbt, prevouts)
+  ValidPof {
+    psbt,
+    prevouts,
+    funding_txs,
+  }
 }
 
 /// Strategy generating any `(m, n)` multisig configuration (`1 <= m <= n <= 3`).
