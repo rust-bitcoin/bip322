@@ -232,8 +232,9 @@ fn encoded_witnesses_reject_more_than_max_witness_items() {
     Verification::Invalid(Error::InvalidWitness)
   ));
 
-  let mut to_sign =
-    create_to_sign(&create_to_spend(&v0, "foo"), None, LockParams::default()).unsigned_tx;
+  let mut to_sign = create_to_sign(&create_to_spend(&v0, "foo"), None, LockParams::default())
+    .unwrap()
+    .unsigned_tx;
   to_sign.input[0].witness = excessive.clone();
   let mut transaction_bytes = Vec::new();
   to_sign.consensus_encode(&mut transaction_bytes).unwrap();
@@ -258,8 +259,9 @@ fn encoded_witnesses_reject_more_than_max_witness_items() {
     Verification::Inconclusive
   ));
 
-  let mut to_sign =
-    create_to_sign(&create_to_spend(&v1, "foo"), None, LockParams::default()).unsigned_tx;
+  let mut to_sign = create_to_sign(&create_to_spend(&v1, "foo"), None, LockParams::default())
+    .unwrap()
+    .unsigned_tx;
   to_sign.input[0].witness = excessive;
   let mut transaction_bytes = Vec::new();
   to_sign.consensus_encode(&mut transaction_bytes).unwrap();
@@ -360,6 +362,7 @@ fn encoded_unknown_leaf_version_over_the_item_limit_is_inconclusive() {
     None,
     LockParams::default(),
   )
+  .unwrap()
   .unsigned_tx;
   to_sign.input[0].witness = witness;
   assert!(matches!(
@@ -400,6 +403,7 @@ fn encoded_unknown_v1_witnesses_are_inconclusive() {
     None,
     LockParams::default(),
   )
+  .unwrap()
   .unsigned_tx;
   to_sign.input[0].witness = witness;
   let mut transaction_bytes = Vec::new();
@@ -439,6 +443,7 @@ fn encoded_p2sh_witnesses_over_the_item_limit_are_inconclusive() {
     None,
     LockParams::default(),
   )
+  .unwrap()
   .unsigned_tx;
   to_sign.input[0].witness = witness;
   let mut transaction_bytes = Vec::new();
@@ -528,6 +533,7 @@ fn future_witness_versions_stay_inconclusive_over_the_item_limit() {
     None,
     LockParams::default(),
   )
+  .unwrap()
   .unsigned_tx;
   to_sign.input[0].witness = witness;
   let mut transaction_bytes = Vec::new();
