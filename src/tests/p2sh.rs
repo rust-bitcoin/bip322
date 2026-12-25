@@ -118,17 +118,18 @@ fn sign_p2sh_p2wpkh_rejects_mismatched_key() {
     .assume_checked();
 
   let to_spend = create_to_spend(&victim, "foo");
-  let to_sign = create_to_sign(&to_spend, None, LockParams::default()).unwrap();
+  let mut to_sign = create_to_sign(&to_spend, None, LockParams::default()).unwrap();
 
   assert!(matches!(
     create_message_signature_p2sh_p2wpkh(
-      &to_sign,
+      &mut to_sign,
       &PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap(),
       &to_spend.output[0],
       0,
     ),
     Err(Error::PublicKeyMismatch)
   ));
+  assert!(to_sign.inputs[0].final_script_sig.is_none());
 }
 
 #[test]

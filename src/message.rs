@@ -92,26 +92,48 @@ pub fn create_to_spend_from_script(
 }
 
 /// Create the `to_sign` transaction.
+///
+/// Validates that `to_spend` matches the BIP-322 virtual transaction format
+/// (version 0, zero lock time, a single null-outpoint input with `OP_0 <32-byte
+/// hash>` `scriptSig`, sequence 0, empty witness, and a single zero-value
+/// output), returning [`Error::ToSpendInvalid`] otherwise.
 pub fn create_to_sign(
   to_spend: &Transaction,
   witness: Option<Witness>,
   locks: LockParams,
 ) -> Result<Psbt> {
-  if to_spend.output.is_empty() {
-    return Err(Error::ToSignInvalid);
+  if !is_valid_to_spend(to_spend) {
+    return Err(Error::ToSpendInvalid);
   }
 
   let mut psbt = Psbt::from_unsigned_tx(to_sign_transaction(to_spend, &[], locks))
     .expect("unsigned transaction has empty script_sigs and witnesses");
 
-  psbt.inputs[0].witness_utxo = Some(TxOut {
-    value: Amount::ZERO,
-    script_pubkey: to_spend.output[0].script_pubkey.clone(),
-  });
+  psbt.inputs[0].witness_utxo = Some(to_spend.output[0].clone());
 
   psbt.inputs[0].final_script_witness = witness;
 
   Ok(psbt)
+}
+
+fn is_valid_to_spend(to_spend: &Transaction) -> bool {
+  let [input] = to_spend.input.as_slice() else {
+    return false;
+  };
+  let [output] = to_spend.output.as_slice() else {
+    return false;
+  };
+  let script = input.script_sig.as_bytes();
+
+  to_spend.version == Version(0)
+    && to_spend.lock_time == LockTime::ZERO
+    && input.previous_output.is_null()
+    && input.sequence == Sequence(0)
+    && input.witness.is_empty()
+    && script.len() == 34
+    && script[0] == opcodes::OP_0.to_u8()
+    && script[1] == opcodes::all::OP_PUSHBYTES_32.to_u8()
+    && output.value == Amount::ZERO
 }
 
 /// The unsigned `to_sign` transaction: the challenge input, then one input

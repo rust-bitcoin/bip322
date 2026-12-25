@@ -131,16 +131,14 @@ pub fn verify_simple(
     return Verification::Invalid(error);
   }
 
-  let to_sign = match create_to_sign(
+  let to_sign = create_to_sign(
     &create_to_spend(address, &message),
     Some(signature),
     LockParams::default(),
-  ) {
-    Ok(to_sign) => to_sign
-      .extract_tx()
-      .expect("extracting a freshly built transaction cannot fail"),
-    Err(error) => return Verification::Invalid(error),
-  };
+  )
+  .expect("to_spend from create_to_spend is valid")
+  .extract_tx()
+  .expect("extracting a freshly built transaction cannot fail");
 
   verify_full(address, &message, to_sign)
 }

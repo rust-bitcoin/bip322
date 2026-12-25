@@ -34,6 +34,8 @@ pub enum Error {
     #[snafu(source(from(bitcoin::psbt::ExtractTxError, Box::new)))]
     source: Box<bitcoin::psbt::ExtractTxError>,
   },
+  #[snafu(display("To spend transaction invalid"))]
+  ToSpendInvalid,
   #[snafu(display("To sign transaction invalid"))]
   ToSignInvalid,
   #[snafu(display("Base64 decode error for transaction `{transaction}`"))]
