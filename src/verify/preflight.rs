@@ -197,17 +197,21 @@ impl<'a> Cursor<'a> {
 
   /// A CompactSize, which rust-bitcoin requires to be minimally encoded.
   fn compact_size(&mut self) -> Option<u64> {
-    let (width, minimum) = match *self.take(1)?.first()? {
-      0xfd => (2, 0xfd),
-      0xfe => (4, 0x1_0000),
-      0xff => (8, 0x1_0000_0000),
+    let (value, minimum) = match *self.take(1)?.first()? {
+      0xfd => (
+        u64::from(u16::from_le_bytes(self.take(2)?.try_into().ok()?)),
+        0xfd,
+      ),
+      0xfe => (
+        u64::from(u32::from_le_bytes(self.take(4)?.try_into().ok()?)),
+        0x1_0000,
+      ),
+      0xff => (
+        u64::from_le_bytes(self.take(8)?.try_into().ok()?),
+        0x1_0000_0000,
+      ),
       value => return Some(u64::from(value)),
     };
-    let value = self
-      .take(width)?
-      .iter()
-      .rev()
-      .fold(0, |value, byte| (value << 8) | u64::from(*byte));
     (value >= minimum).then_some(value)
   }
 
@@ -215,7 +219,10 @@ impl<'a> Cursor<'a> {
   /// bytes must be able to hold.
   fn count(&mut self, size: u64) -> Option<u64> {
     let count = self.compact_size()?;
-    (count <= self.remaining() as u64 / size).then_some(count)
+    count
+      .checked_mul(size)
+      .filter(|min| *min <= self.remaining() as u64)
+      .map(|_| count)
   }
 
   fn witness(&mut self, max_items: Option<usize>) -> Result<(), PreflightError> {

@@ -26,6 +26,9 @@ unused:
 coverage:
   cargo llvm-cov
 
+mutants:
+  cargo mutants -- --lib --all-features
+
 locks:
   #!/usr/bin/env bash
   set -euo pipefail

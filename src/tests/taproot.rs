@@ -775,6 +775,8 @@ fn p2tr_single_key_template_rejects_oversized_and_empty_keys() {
     verify_full(&address, "foo", tx)
   };
 
+  // A 520-byte unknown key is at the element limit and stays inconclusive.
+  assert!(matches!(verify(&[7; 520]), Verification::Inconclusive));
   // No push may exceed the element size limit.
   assert!(matches!(
     verify(&[7; 521]),

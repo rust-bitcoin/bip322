@@ -479,6 +479,8 @@ fn encoded_psbt_non_witness_utxo_over_the_item_limit_is_inconclusive() {
 
 #[test]
 fn witness_item_limit_boundaries_are_inclusive() {
+  assert_eq!(MAX_WITNESS_ITEMS, 1003);
+
   let at_limit = witness_with_empty_items(MAX_WITNESS_ITEMS, &[]);
   let mut bytes = Vec::new();
   at_limit.consensus_encode(&mut bytes).unwrap();
@@ -745,9 +747,9 @@ fn sigops_cost_limit_boundary_and_weighting() {
     Verification::Invalid(Error::ToSignInvalid)
   ));
 
-  // Accurate OP_16 OP_CHECKMULTISIG counts 16 (not 20):
-  // 5 * 15_920 + (16 + 4 * 20) * 4 + 1 (P2WPKH) = 79_985 <= 80_000, allowed.
-  let p2sh_accurate = unexecuted_sigops_script(4, true, 0);
+  // Accurate OP_16 OP_CHECKMULTISIG counts exactly 16 (not 20 and not 1):
+  // 5 * 15_920 + (16 + 4 * 20 + 4) * 4 = 80_000 (allowed with P2TR, rejected with P2WPKH +1).
+  let p2sh_accurate = unexecuted_sigops_script(4, true, 4);
   let accurate_inputs = vec![
     p2sh_max.clone(),
     p2sh_max.clone(),
@@ -757,8 +759,12 @@ fn sigops_cost_limit_boundary_and_weighting() {
     p2sh_accurate,
   ];
   assert!(matches!(
-    verify_pof_scripts(SEGWIT_ADDRESS, WIF_PRIVATE_KEY, &accurate_inputs, None),
+    verify_pof_scripts(TAPROOT_ADDRESS, WIF_PRIVATE_KEY, &accurate_inputs, None),
     Verification::Inconclusive
+  ));
+  assert!(matches!(
+    verify_pof_scripts(SEGWIT_ADDRESS, WIF_PRIVATE_KEY, &accurate_inputs, None),
+    Verification::Invalid(Error::ToSignInvalid)
   ));
 
   // Witness v0 P2WSH sigops have weight 1 (not 4):
@@ -792,4 +798,23 @@ fn sigops_cost_limit_boundary_and_weighting() {
     ),
     Verification::Invalid(Error::ToSignInvalid)
   ));
+}
+
+#[test]
+fn validate_weight_enforces_exact_block_weight_boundary() {
+  let (_, base_tx) = full_p2wpkh_to_sign();
+  let extra_wu = (bitcoin::Weight::MAX_BLOCK - base_tx.weight()).to_wu() as usize;
+
+  let mut exact = base_tx.clone();
+  exact.input[0].witness.push(vec![0; extra_wu - 5]);
+  assert_eq!(exact.weight(), bitcoin::Weight::MAX_BLOCK);
+  assert!(validate_weight(&exact).is_ok());
+
+  let mut over = base_tx;
+  over.input[0].witness.push(vec![0; extra_wu - 4]);
+  assert_eq!(
+    over.weight(),
+    bitcoin::Weight::MAX_BLOCK + bitcoin::Weight::from_wu(1)
+  );
+  assert!(matches!(validate_weight(&over), Err(Error::ToSignInvalid)));
 }

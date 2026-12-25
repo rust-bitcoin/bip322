@@ -296,29 +296,58 @@ fn pof_encoded_verifier_reports_oversized_base64_text_as_inconclusive() {
 
 #[test]
 fn pof_encoded_verifier_reports_oversized_decoded_payloads_as_inconclusive() {
-  let (address, mut psbt) = pof_with_p2wpkh_challenge(&[pof_p2tr_proof_input()]);
+  let first = pof_p2tr_proof_input();
+  let mut second = pof_p2tr_proof_input();
+  second.outpoint.vout += 1;
+  let (address, psbt) = pof_with_p2wpkh_challenge(&[first, second]);
 
-  // Pad a valid proof with an unknown global field so the decoded PSBT is
-  // exactly two bytes over the limit. Its Base64 text stays within the text
-  // limit, so the decoded-size check is what must reject it.
-  let base = psbt.serialize().len();
-  let pair_overhead = 1 + 1 + 5; // key length, key type, value length
-  let value_len = MAX_POF_DECODED_SIZE + 2 - base - pair_overhead;
-  psbt.unknown.insert(
-    bitcoin::psbt::raw::Key {
-      type_value: 0xfc,
-      key: Vec::new(),
-    },
-    vec![0; value_len],
-  );
+  let padded = |target_size: usize| {
+    let mut psbt = psbt.clone();
+    // Spread padding across the 5 PSBT maps (global, 3 inputs, 1 output) so
+    // each map stays within rust-bitcoin's per-map MAX_VEC_SIZE (4_000_000).
+    let mut remaining = target_size - psbt.serialize().len();
+    let [in0, in1, in2] = psbt.inputs.as_mut_slice() else {
+      unreachable!();
+    };
+    let maps = [
+      &mut psbt.unknown,
+      &mut in0.unknown,
+      &mut in1.unknown,
+      &mut in2.unknown,
+      &mut psbt.outputs[0].unknown,
+    ];
+    let pair_overhead = 1 + 1 + 5; // key length, key type, 5-byte value length
+    for (i, map) in maps.into_iter().enumerate() {
+      let slots_left = 5 - i;
+      let value_len = remaining / slots_left - pair_overhead;
+      map.insert(
+        bitcoin::psbt::raw::Key {
+          type_value: 0xf0,
+          key: Vec::new(),
+        },
+        vec![0; value_len],
+      );
+      remaining -= pair_overhead + value_len;
+    }
+    let bytes = psbt.serialize();
+    assert_eq!(bytes.len(), target_size);
+    format!(
+      "{POF_SIGNATURE_PREFIX}{}",
+      general_purpose::STANDARD.encode(&bytes)
+    )
+  };
 
-  let bytes = psbt.serialize();
-  assert_eq!(bytes.len(), MAX_POF_DECODED_SIZE + 2);
+  // At exactly MAX_POF_DECODED_SIZE, the decoded proof is still verified.
+  assert_valid(verify_pof_encoded(
+    &address.to_string(),
+    POF_P2TR_MESSAGE,
+    &padded(MAX_POF_DECODED_SIZE),
+  ));
 
-  let encoded = format!(
-    "{POF_SIGNATURE_PREFIX}{}",
-    general_purpose::STANDARD.encode(&bytes)
-  );
+  // Pad a valid proof so the decoded PSBT is exactly two bytes over the limit.
+  // Its Base64 text stays within the text limit, so the decoded-size check is
+  // what must report it as inconclusive.
+  let encoded = padded(MAX_POF_DECODED_SIZE + 2);
   assert_eq!(
     encoded.len(),
     POF_SIGNATURE_PREFIX.len() + MAX_POF_ENCODED_SIZE
@@ -327,6 +356,73 @@ fn pof_encoded_verifier_reports_oversized_decoded_payloads_as_inconclusive() {
     verify_pof_encoded(&address.to_string(), POF_P2TR_MESSAGE, &encoded),
     Verification::Inconclusive
   ));
+}
+
+#[test]
+fn psbt_preflight_enforces_field_encoding_size_limit() {
+  let (_, base_psbt) = pof_with_p2wpkh_challenge(&[pof_p2tr_proof_input()]);
+
+  // Build a valid final_script_witness whose consensus encoding is target_size bytes.
+  let witness_of_size = |target_size: usize| {
+    // 1 byte item count (1) + 5 byte CompactSize length + payload bytes.
+    Witness::from_slice(&[vec![0; target_size - 6]])
+  };
+
+  // Build a valid non_witness_utxo transaction whose consensus encoding is target_size bytes.
+  let tx_of_size = |target_size: usize| {
+    let mut tx = Transaction {
+      version: Version(2),
+      lock_time: LockTime::ZERO,
+      input: vec![TxIn {
+        witness: Witness::from_slice(&[Vec::new()]),
+        ..TxIn::default()
+      }],
+      output: vec![TxOut {
+        value: Amount::ZERO,
+        script_pubkey: ScriptBuf::new(),
+      }],
+    };
+    let base = bitcoin::consensus::serialize(&tx).len();
+    // Replacing the 1-byte empty witness item length with a 5-byte CompactSize + L bytes
+    // adds (4 + L) bytes.
+    tx.input[0].witness = Witness::from_slice(&[vec![0; target_size - base - 4]]);
+    assert_eq!(bitcoin::consensus::serialize(&tx).len(), target_size);
+    tx
+  };
+
+  // PSBT_IN_FINAL_SCRIPTWITNESS: exact MAX_ENCODING_SIZE is valid, +1 is malformed.
+  for (size, expected) in [
+    (
+      MAX_ENCODING_SIZE,
+      Check::Valid(PsbtShape {
+        inputs: 2,
+        outputs: 1,
+      }),
+    ),
+    (MAX_ENCODING_SIZE + 1, Check::Malformed),
+  ] {
+    let mut psbt = base_psbt.clone();
+    let witness = witness_of_size(size);
+    assert_eq!(bitcoin::consensus::serialize(&witness).len(), size);
+    psbt.inputs[1].final_script_witness = Some(witness);
+    assert_eq!(preflight::psbt(&psbt.serialize()), expected, "size {size}");
+  }
+
+  // PSBT_IN_NON_WITNESS_UTXO: exact MAX_ENCODING_SIZE is valid, +1 is malformed.
+  for (size, expected) in [
+    (
+      MAX_ENCODING_SIZE,
+      Check::Valid(PsbtShape {
+        inputs: 2,
+        outputs: 1,
+      }),
+    ),
+    (MAX_ENCODING_SIZE + 1, Check::Malformed),
+  ] {
+    let mut psbt = base_psbt.clone();
+    psbt.inputs[1].non_witness_utxo = Some(tx_of_size(size));
+    assert_eq!(preflight::psbt(&psbt.serialize()), expected, "size {size}");
+  }
 }
 
 #[test]

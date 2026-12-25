@@ -104,6 +104,53 @@ fn sign_psbt_rejects_script_layout_not_matching_challenge() {
     ),
     Err(Error::WitnessScriptMismatch)
   ));
+
+  // P2SH-P2WSH witness_script + matching redeem_script, but a different P2SH challenge.
+  let other_p2sh = Address::from_str(P2SH_MULTISIG_2OF2_ADDRESS)
+    .unwrap()
+    .assume_checked();
+  let witness_script = ScriptBuf::from_hex(P2WSH_2OF2_WITNESS_SCRIPT).unwrap();
+  let p2wsh = ScriptBuf::new_p2wsh(&witness_script.wscript_hash());
+  let mut psbt = create_bip322_psbt(&other_p2sh, "foo", None, &[], LockParams::default()).unwrap();
+  psbt.inputs[0].witness_script = Some(witness_script);
+  psbt.inputs[0].redeem_script = Some(p2wsh);
+  assert!(matches!(
+    sign_bip322_psbt_input(
+      &mut psbt.clone(),
+      &PrivateKey::from_wif(P2WSH_2OF2_PRIVATE_KEY_1).unwrap(),
+      0
+    ),
+    Err(Error::WitnessScriptMismatch)
+  ));
+  assert!(matches!(
+    finalize_bip322_psbt(psbt),
+    Err(Error::WitnessScriptMismatch)
+  ));
+}
+
+#[test]
+fn sign_psbt_p2sh_p2wpkh_checks_prepopulated_redeem_script() {
+  let address = Address::from_str(NESTED_SEGWIT_ADDRESS)
+    .unwrap()
+    .assume_checked();
+  let private_key = PrivateKey::from_wif(NESTED_SEGWIT_WIF_PRIVATE_KEY).unwrap();
+  let other_key = PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap();
+  let secp = Secp256k1::new();
+
+  let matching_redeem =
+    ScriptBuf::new_p2wpkh(&private_key.public_key(&secp).wpubkey_hash().unwrap());
+  let wrong_redeem = ScriptBuf::new_p2wpkh(&other_key.public_key(&secp).wpubkey_hash().unwrap());
+
+  let mut psbt = create_bip322_psbt(&address, "foo", None, &[], LockParams::default()).unwrap();
+  psbt.inputs[0].redeem_script = Some(matching_redeem);
+  assert!(sign_bip322_psbt_input(&mut psbt, &private_key, 0).is_ok());
+
+  let mut bad = create_bip322_psbt(&address, "foo", None, &[], LockParams::default()).unwrap();
+  bad.inputs[0].redeem_script = Some(wrong_redeem);
+  assert!(matches!(
+    sign_bip322_psbt_input(&mut bad, &private_key, 0),
+    Err(Error::PublicKeyMismatch)
+  ));
 }
 
 #[test]

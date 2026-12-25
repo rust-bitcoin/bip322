@@ -84,6 +84,43 @@ impl BoundPublicKey {
   }
 }
 
+/// An x-only public key bound to the spent Taproot output: either the output
+/// key from its scriptPubKey or a key named by a committed tapscript leaf.
+#[derive(Clone, Copy)]
+pub(crate) struct BoundXOnlyKey(XOnlyPublicKey);
+
+impl BoundXOnlyKey {
+  /// The output key of a P2TR `script_pubkey`.
+  pub(crate) fn p2tr(script_pubkey: &Script) -> Result<Self> {
+    if !script_pubkey.is_p2tr() {
+      return Err(Error::ToSignInvalid);
+    }
+
+    XOnlyPublicKey::from_slice(&script_pubkey.as_bytes()[2..])
+      .map(Self)
+      .map_err(|_| Error::InvalidPublicKey)
+  }
+
+  /// Verifies that `signature` signs `sighash` under this key.
+  pub(crate) fn verify(&self, sighash: &Message, signature: &Signature) -> Result<()> {
+    Secp256k1::verification_only()
+      .verify_schnorr(signature, sighash, &self.0)
+      .context(error::SignatureInvalid)
+  }
+}
+
+/// The key push of a committed `<key> OP_CHECKSIG` tapscript leaf.
+pub(crate) enum TapscriptKey {
+  /// The key push exceeds `MAX_SCRIPT_ELEMENT_SIZE`.
+  Oversized,
+  /// An empty key push (`OP_0 OP_CHECKSIG`), which always fails consensus.
+  Empty,
+  /// A non-empty key of length other than 32, reserved for BIP-342 upgrades.
+  Unknown,
+  /// A 32-byte key from the committed leaf, validated as an x-only public key.
+  Known(Result<BoundXOnlyKey>),
+}
+
 /// A Taproot script-path leaf as the witness presents it: the control block,
 /// the leaf script, and the number of initial stack items below them. Nothing
 /// here is checked against the output key yet.
@@ -117,10 +154,10 @@ impl<'a> TapLeaf<'a> {
   }
 
   /// The leaf, if the control block commits `output_key` to it.
-  pub(crate) fn commit(&self, output_key: XOnlyPublicKey) -> Option<CommittedLeaf<'a>> {
+  pub(crate) fn commit(&self, output_key: BoundXOnlyKey) -> Option<CommittedLeaf<'a>> {
     self
       .control
-      .verify_taproot_commitment(&Secp256k1::verification_only(), output_key, self.script)
+      .verify_taproot_commitment(&Secp256k1::verification_only(), output_key.0, self.script)
       .then_some(CommittedLeaf {
         version: self.control.leaf_version,
         script: self.script,
@@ -142,5 +179,72 @@ impl<'a> CommittedLeaf<'a> {
 
   pub(crate) fn script(self) -> &'a Script {
     self.script
+  }
+
+  /// The key push of a `<key> OP_CHECKSIG` tapscript leaf, if `self` is a
+  /// BIP-342 tapscript matching that template. Any 32-byte key is bound
+  /// because the leaf naming it is.
+  pub(crate) fn checksig_key(self) -> Option<TapscriptKey> {
+    if self.version != LeafVersion::TapScript {
+      return None;
+    }
+
+    let mut instructions = self.script.instructions_minimal();
+    let (
+      Some(Ok(Instruction::PushBytes(key))),
+      Some(Ok(Instruction::Op(opcodes::all::OP_CHECKSIG))),
+      None,
+    ) = (
+      instructions.next(),
+      instructions.next(),
+      instructions.next(),
+    )
+    else {
+      return None;
+    };
+
+    Some(match key.len() {
+      len if len > MAX_SCRIPT_ELEMENT_SIZE => TapscriptKey::Oversized,
+      0 => TapscriptKey::Empty,
+      32 => TapscriptKey::Known(
+        XOnlyPublicKey::from_slice(key.as_bytes())
+          .map(BoundXOnlyKey)
+          .map_err(|_| Error::InvalidPublicKey),
+      ),
+      _ => TapscriptKey::Unknown,
+    })
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use bitcoin::taproot::TaprootBuilder;
+
+  #[test]
+  fn committed_leaf_checksig_key_rejects_unknown_leaf_version() {
+    let secp = Secp256k1::new();
+    let keypair = Keypair::from_seckey_slice(&secp, &[1; 32]).unwrap();
+    let (internal_key, _) = XOnlyPublicKey::from_keypair(&keypair);
+    let script = ScriptBuf::builder()
+      .push_x_only_key(&internal_key)
+      .push_opcode(opcodes::all::OP_CHECKSIG)
+      .into_script();
+    let unknown_version = LeafVersion::from_consensus(0xc2).unwrap();
+    let spend_info = TaprootBuilder::new()
+      .add_leaf_with_ver(0, script.clone(), unknown_version)
+      .unwrap()
+      .finalize(&secp, internal_key)
+      .unwrap();
+    let output_key =
+      BoundXOnlyKey::p2tr(&ScriptBuf::new_p2tr_tweaked(spend_info.output_key())).unwrap();
+    let control = spend_info
+      .control_block(&(script.clone(), unknown_version))
+      .unwrap();
+    let committed = TapLeaf::new(control, &script, 1)
+      .commit(output_key)
+      .unwrap();
+
+    assert!(committed.checksig_key().is_none());
   }
 }

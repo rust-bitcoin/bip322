@@ -50,6 +50,58 @@ fn roundtrip_legacy_typed() {
 }
 
 #[test]
+fn verify_legacy_rejects_invalid_proofs() {
+  let address = Address::from_str(LEGACY_ADDRESS).unwrap().assume_checked();
+  let private_key = PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap();
+  let other_key = PrivateKey::from_wif(NESTED_SEGWIT_WIF_PRIVATE_KEY).unwrap();
+  let other_address = Address::p2pkh(
+    other_key.public_key(&Secp256k1::new()),
+    bitcoin::Network::Bitcoin,
+  );
+  let segwit_address = Address::from_str(SEGWIT_ADDRESS).unwrap().assume_checked();
+
+  let signature = crate::sign::sign_legacy(&address, "foo", &private_key).unwrap();
+  let encoded = crate::sign::sign_legacy_encoded(LEGACY_ADDRESS, "foo", WIF_PRIVATE_KEY).unwrap();
+
+  // Wrong message recovers a different public key and fails key matching.
+  assert!(matches!(
+    crate::verify::verify_legacy(&address, "bar", signature),
+    Err(Error::PublicKeyMismatch)
+  ));
+  assert!(matches!(
+    crate::verify::verify_legacy_encoded(LEGACY_ADDRESS, "bar", &encoded),
+    Err(Error::PublicKeyMismatch)
+  ));
+
+  // Signature from an unrelated P2PKH key must not verify for the victim address.
+  let attacker_sig = crate::sign::sign_legacy(&other_address, "foo", &other_key).unwrap();
+  let attacker_encoded = crate::sign::sign_legacy_encoded(
+    &other_address.to_string(),
+    "foo",
+    NESTED_SEGWIT_WIF_PRIVATE_KEY,
+  )
+  .unwrap();
+  assert!(matches!(
+    crate::verify::verify_legacy(&address, "foo", attacker_sig),
+    Err(Error::PublicKeyMismatch)
+  ));
+  assert!(matches!(
+    crate::verify::verify_legacy_encoded(LEGACY_ADDRESS, "foo", &attacker_encoded),
+    Err(Error::PublicKeyMismatch)
+  ));
+
+  // Non-P2PKH addresses are unsupported by BIP-137 legacy verification.
+  assert!(matches!(
+    crate::verify::verify_legacy(&segwit_address, "foo", signature),
+    Err(Error::UnsupportedAddress { .. })
+  ));
+  assert!(matches!(
+    crate::verify::verify_legacy_encoded(SEGWIT_ADDRESS, "foo", &encoded),
+    Err(Error::UnsupportedAddress { .. })
+  ));
+}
+
+#[test]
 fn sign_legacy_rejects_mismatched_key_and_unsupported_address() {
   let private_key = PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap();
 
@@ -86,14 +138,17 @@ fn legacy_address_rejects_simple_proof() {
 #[test]
 fn legacy_and_v0_opcode_limit_is_enforced() {
   let script_with_ops = |non_push_ops| {
-    let mut builder = ScriptBuf::builder().push_opcode(opcodes::all::OP_PUSHNUM_1);
+    // Use OP_16 (the highest push-only opcode) to ensure push opcodes do not
+    // count toward MAX_OPS_PER_SCRIPT.
+    let mut builder = ScriptBuf::builder().push_opcode(opcodes::all::OP_PUSHNUM_16);
     for _ in 0..non_push_ops {
       builder = builder.push_opcode(opcodes::all::OP_0NOTEQUAL);
     }
     builder.into_script()
   };
 
-  for (non_push_ops, within_limit) in [(200, true), (202, false)] {
+  for (non_push_ops, within_limit) in [(MAX_OPS_PER_SCRIPT, true), (MAX_OPS_PER_SCRIPT + 1, false)]
+  {
     let script = script_with_ops(non_push_ops);
     let p2wsh = Address::p2wsh(&script, bitcoin::Network::Bitcoin);
     let to_spend = create_to_spend(&p2wsh, "foo");

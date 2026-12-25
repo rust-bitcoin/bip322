@@ -45,14 +45,19 @@ pub(super) fn sign_input(
         let p2wsh_redeem = ScriptBuf::new_p2wsh(&ws.wscript_hash());
 
         if *spk == ScriptBuf::new_p2sh(&ws.script_hash()) {
-          sign_p2sh_multisig(to_sign, private_keys, ws, input_index)?
-        } else if *spk == ScriptBuf::new_p2sh(&p2wsh_redeem.script_hash()) {
-          sign_p2sh_p2wsh(
+          create_message_signature_p2sh_multisig(
             to_sign,
             private_keys,
             ws,
-            &p2wsh_redeem,
-            prevouts[input_index].value,
+            &prevouts[input_index],
+            input_index,
+          )?
+        } else if *spk == ScriptBuf::new_p2sh(&p2wsh_redeem.script_hash()) {
+          create_message_signature_p2sh_p2wsh(
+            to_sign,
+            private_keys,
+            ws,
+            &prevouts[input_index],
             input_index,
           )?
         } else {
@@ -202,10 +207,7 @@ pub fn create_message_signature_taproot(
   input_index: usize,
   aux_rand: Option<[u8; 32]>,
 ) -> Result<Witness> {
-  if input_index >= to_sign.inputs.len()
-    || input_index >= to_sign.unsigned_tx.input.len()
-    || prevouts.len() != to_sign.unsigned_tx.input.len()
-  {
+  if input_index >= to_sign.inputs.len() || input_index >= to_sign.unsigned_tx.input.len() {
     return Err(Error::ToSignInvalid);
   }
 
@@ -309,31 +311,15 @@ pub fn create_message_signature_p2sh_p2wsh(
     return Err(Error::WitnessScriptMismatch);
   }
 
-  sign_p2sh_p2wsh(
+  let witness = sign_p2wsh_witness(
     to_sign,
     private_keys,
     witness_script,
-    &p2wsh_redeem,
     prevout.value,
     input_index,
-  )
-}
+  )?;
 
-fn sign_p2sh_p2wsh(
-  to_sign: &mut Psbt,
-  private_keys: &[PrivateKey],
-  witness_script: &ScriptBuf,
-  p2wsh_redeem: &Script,
-  value: Amount,
-  input_index: usize,
-) -> Result<Witness> {
-  if input_index >= to_sign.inputs.len() || input_index >= to_sign.unsigned_tx.input.len() {
-    return Err(Error::ToSignInvalid);
-  }
-
-  let witness = sign_p2wsh_witness(to_sign, private_keys, witness_script, value, input_index)?;
-
-  to_sign.inputs[input_index].final_script_sig = Some(push_only_script(p2wsh_redeem));
+  to_sign.inputs[input_index].final_script_sig = Some(push_only_script(&p2wsh_redeem));
 
   Ok(witness)
 }
@@ -389,23 +375,6 @@ pub fn create_message_signature_p2sh_multisig(
 
   if prevout.script_pubkey != ScriptBuf::new_p2sh(&redeem_script.script_hash()) {
     return Err(Error::WitnessScriptMismatch);
-  }
-
-  sign_p2sh_multisig(to_sign, private_keys, redeem_script, input_index)
-}
-
-fn sign_p2sh_multisig(
-  to_sign: &mut Psbt,
-  private_keys: &[PrivateKey],
-  redeem_script: &ScriptBuf,
-  input_index: usize,
-) -> Result<Witness> {
-  if redeem_script.len() > MAX_SCRIPT_ELEMENT_SIZE {
-    return Err(Error::InvalidWitness);
-  }
-
-  if input_index >= to_sign.inputs.len() || input_index >= to_sign.unsigned_tx.input.len() {
-    return Err(Error::ToSignInvalid);
   }
 
   let secp = Secp256k1::new();

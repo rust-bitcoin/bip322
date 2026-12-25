@@ -460,6 +460,20 @@ fn verification_predicates() {
   assert!(!invalid.is_valid());
   assert!(!invalid.is_inconclusive());
   assert!(invalid.is_invalid());
+
+  let program = bitcoin::WitnessProgram::new(bitcoin::WitnessVersion::V2, &[0u8; 32]).unwrap();
+  let unknown = Address::from_witness_program(program, bitcoin::Network::Bitcoin);
+  let to_sign = create_to_sign(
+    &create_to_spend(&unknown, "Hello World"),
+    None,
+    LockParams::default(),
+  )
+  .unwrap()
+  .extract_tx_unchecked_fee_rate();
+  let inconclusive = verify_full(&unknown, "Hello World", to_sign);
+  assert!(!inconclusive.is_valid());
+  assert!(inconclusive.is_inconclusive());
+  assert!(!inconclusive.is_invalid());
 }
 
 #[test]
@@ -795,10 +809,21 @@ fn detection_requires_every_property() {
       .unwrap();
   assert!(detect_bip322_psbt(&psbt).is_none());
 
+  // mismatched PSBT input map cardinality (inputs only)
+  let mut psbt = build();
+  psbt.inputs.push(bitcoin::psbt::Input::default());
+  assert!(detect_bip322_psbt(&psbt).is_none());
+
+  // mismatched PSBT output map cardinality (outputs only)
+  let mut psbt = build();
+  psbt.outputs.push(bitcoin::psbt::Output::default());
+  assert!(detect_bip322_psbt(&psbt).is_none());
+
   // more than one output
   let mut psbt = build();
   let output = psbt.unsigned_tx.output[0].clone();
   psbt.unsigned_tx.output.push(output);
+  psbt.outputs.push(bitcoin::psbt::Output::default());
   assert!(detect_bip322_psbt(&psbt).is_none());
 
   // non-zero output value
@@ -1179,4 +1204,45 @@ fn p2pkh_requires_sighash_all() {
       "{sighash_type:?}: got {result:?}"
     );
   }
+}
+
+#[test]
+fn parse_multisig_enforces_instruction_count_and_threshold() {
+  let secp = Secp256k1::new();
+  let key = PrivateKey::from_wif(WIF_PRIVATE_KEY)
+    .unwrap()
+    .public_key(&secp);
+
+  // Minimum valid multisig: 1-of-1 (exactly 4 instructions).
+  let one_of_one = ScriptBuf::builder()
+    .push_opcode(opcodes::all::OP_PUSHNUM_1)
+    .push_key(&key)
+    .push_opcode(opcodes::all::OP_PUSHNUM_1)
+    .push_opcode(opcodes::all::OP_CHECKMULTISIG)
+    .into_script();
+  let (required, keys) = parse_multisig(&one_of_one).unwrap();
+  assert_eq!((required, keys.len()), (1, 1));
+
+  // Fewer than 4 instructions (3 instructions) is rejected.
+  let too_short = ScriptBuf::builder()
+    .push_opcode(opcodes::all::OP_PUSHNUM_1)
+    .push_opcode(opcodes::all::OP_PUSHNUM_1)
+    .push_opcode(opcodes::all::OP_CHECKMULTISIG)
+    .into_script();
+  assert!(matches!(
+    parse_multisig(&too_short),
+    Err(Error::InvalidWitness)
+  ));
+
+  // Threshold exceeding total keys (2-of-1) is rejected.
+  let threshold_too_high = ScriptBuf::builder()
+    .push_opcode(opcodes::all::OP_PUSHNUM_2)
+    .push_key(&key)
+    .push_opcode(opcodes::all::OP_PUSHNUM_1)
+    .push_opcode(opcodes::all::OP_CHECKMULTISIG)
+    .into_script();
+  assert!(matches!(
+    parse_multisig(&threshold_too_high),
+    Err(Error::InvalidWitness)
+  ));
 }
