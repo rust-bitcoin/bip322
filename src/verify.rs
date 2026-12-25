@@ -299,6 +299,9 @@ fn verify_spends(to_sign: &Transaction, spends: &[Spend]) -> Verification {
   };
 
   // Required rules take precedence over upgradeable rules and interpretation.
+  if transaction_sigops_cost(to_sign, spends) > MAX_BLOCK_SIGOPS_COST {
+    return Verification::Invalid(Error::ToSignInvalid);
+  }
   if spends.iter().any(Spend::spends_codeseparator) {
     return Verification::Invalid(Error::CodeSeparator);
   }

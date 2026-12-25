@@ -2,12 +2,63 @@ use super::fixtures::*;
 use super::*;
 use pretty_assertions::assert_eq;
 
+#[cfg(not(feature = "rand"))]
 #[test]
 fn simple_sign_taproot() {
   assert_eq!(
     crate::sign::sign_simple_encoded(TAPROOT_ADDRESS, "Hello World", &[WIF_PRIVATE_KEY], None).unwrap(),
     "smpAUHd69PrJQEv+oKTfZ8l+WROBHuy9HKrbFCJu7U1iK2iiEy1vMU5EfMtjc+VSHM7aU0SDbak5IUZRVno2P5mjSafAQ=="
   );
+}
+
+#[cfg(feature = "rand")]
+#[test]
+fn taproot_signing_uses_aux_randomness() {
+  let first =
+    crate::sign::sign_simple_encoded(TAPROOT_ADDRESS, "Hello World", &[WIF_PRIVATE_KEY], None)
+      .unwrap();
+  let second =
+    crate::sign::sign_simple_encoded(TAPROOT_ADDRESS, "Hello World", &[WIF_PRIVATE_KEY], None)
+      .unwrap();
+  assert_ne!(first, second);
+  assert_valid(verify_simple_encoded(
+    TAPROOT_ADDRESS,
+    "Hello World",
+    &first,
+  ));
+  assert_valid(verify_simple_encoded(
+    TAPROOT_ADDRESS,
+    "Hello World",
+    &second,
+  ));
+
+  let address = Address::from_str(TAPROOT_ADDRESS).unwrap().assume_checked();
+  let private_key = PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap();
+  let mut psbt_a =
+    create_bip322_psbt(&address, "Hello World", None, &[], LockParams::default()).unwrap();
+  let mut psbt_b = psbt_a.clone();
+  sign_bip322_psbt_input(&mut psbt_a, &private_key, 0).unwrap();
+  sign_bip322_psbt_input(&mut psbt_b, &private_key, 0).unwrap();
+  assert_ne!(psbt_a.inputs[0].tap_key_sig, psbt_b.inputs[0].tap_key_sig);
+  assert_valid(verify_full_encoded(
+    TAPROOT_ADDRESS,
+    "Hello World",
+    &finalize_bip322_psbt(psbt_a).unwrap(),
+  ));
+  assert_valid(verify_full_encoded(
+    TAPROOT_ADDRESS,
+    "Hello World",
+    &finalize_bip322_psbt(psbt_b).unwrap(),
+  ));
+
+  // Low-level helper stays deterministic when `aux_rand` is explicitly `None`.
+  let to_spend = create_to_spend(&address, "Hello World");
+  let to_sign = create_to_sign(&to_spend, None, LockParams::default()).unwrap();
+  let sig_a =
+    create_message_signature_taproot(&to_sign, &private_key, &to_spend.output, 0, None).unwrap();
+  let sig_b =
+    create_message_signature_taproot(&to_sign, &private_key, &to_spend.output, 0, None).unwrap();
+  assert_eq!(sig_a, sig_b);
 }
 
 #[test]
