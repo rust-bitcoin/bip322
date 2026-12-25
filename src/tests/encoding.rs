@@ -362,7 +362,7 @@ fn pof_encoded_verifier_reports_oversized_decoded_payloads_as_inconclusive() {
 fn psbt_preflight_enforces_field_encoding_size_limit() {
   let (_, base_psbt) = pof_with_p2wpkh_challenge(&[pof_p2tr_proof_input()]);
 
-  // Build a valid final_script_witness whose consensus encoding is exact_size bytes.
+  // Build a valid final_script_witness whose consensus encoding is target_size bytes.
   let witness_of_size = |target_size: usize| {
     // 1 byte item count (1) + 5 byte CompactSize length + payload bytes.
     Witness::from_slice(&[vec![0; target_size - 6]])

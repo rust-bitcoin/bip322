@@ -799,3 +799,22 @@ fn sigops_cost_limit_boundary_and_weighting() {
     Verification::Invalid(Error::ToSignInvalid)
   ));
 }
+
+#[test]
+fn validate_weight_enforces_exact_block_weight_boundary() {
+  let (_, base_tx) = full_p2wpkh_to_sign();
+  let extra_wu = (bitcoin::Weight::MAX_BLOCK - base_tx.weight()).to_wu() as usize;
+
+  let mut exact = base_tx.clone();
+  exact.input[0].witness.push(vec![0; extra_wu - 5]);
+  assert_eq!(exact.weight(), bitcoin::Weight::MAX_BLOCK);
+  assert!(validate_weight(&exact).is_ok());
+
+  let mut over = base_tx;
+  over.input[0].witness.push(vec![0; extra_wu - 4]);
+  assert_eq!(
+    over.weight(),
+    bitcoin::Weight::MAX_BLOCK + bitcoin::Weight::from_wu(1)
+  );
+  assert!(matches!(validate_weight(&over), Err(Error::ToSignInvalid)));
+}

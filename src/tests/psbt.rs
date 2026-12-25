@@ -154,66 +154,6 @@ fn sign_psbt_p2sh_p2wpkh_checks_prepopulated_redeem_script() {
 }
 
 #[test]
-fn validate_weight_enforces_exact_block_weight_boundary() {
-  let (_, base_tx) = full_p2wpkh_to_sign();
-  let extra_wu = (bitcoin::Weight::MAX_BLOCK - base_tx.weight()).to_wu() as usize;
-
-  let mut exact = base_tx.clone();
-  exact.input[0].witness.push(vec![0; extra_wu - 5]);
-  assert_eq!(exact.weight(), bitcoin::Weight::MAX_BLOCK);
-  assert!(validate_weight(&exact).is_ok());
-
-  let mut over = base_tx;
-  over.input[0].witness.push(vec![0; extra_wu - 4]);
-  assert_eq!(
-    over.weight(),
-    bitcoin::Weight::MAX_BLOCK + bitcoin::Weight::from_wu(1)
-  );
-  assert!(matches!(validate_weight(&over), Err(Error::ToSignInvalid)));
-}
-
-#[test]
-fn parse_multisig_enforces_instruction_count_and_threshold() {
-  let secp = Secp256k1::new();
-  let key = PrivateKey::from_wif(WIF_PRIVATE_KEY)
-    .unwrap()
-    .public_key(&secp);
-
-  // Minimum valid multisig: 1-of-1 (exactly 4 instructions).
-  let one_of_one = ScriptBuf::builder()
-    .push_opcode(opcodes::all::OP_PUSHNUM_1)
-    .push_key(&key)
-    .push_opcode(opcodes::all::OP_PUSHNUM_1)
-    .push_opcode(opcodes::all::OP_CHECKMULTISIG)
-    .into_script();
-  let (required, keys) = parse_multisig(&one_of_one).unwrap();
-  assert_eq!((required, keys.len()), (1, 1));
-
-  // Fewer than 4 instructions (3 instructions) is rejected.
-  let too_short = ScriptBuf::builder()
-    .push_opcode(opcodes::all::OP_PUSHNUM_1)
-    .push_opcode(opcodes::all::OP_PUSHNUM_1)
-    .push_opcode(opcodes::all::OP_CHECKMULTISIG)
-    .into_script();
-  assert!(matches!(
-    parse_multisig(&too_short),
-    Err(Error::InvalidWitness)
-  ));
-
-  // Threshold exceeding total keys (2-of-1) is rejected.
-  let threshold_too_high = ScriptBuf::builder()
-    .push_opcode(opcodes::all::OP_PUSHNUM_2)
-    .push_key(&key)
-    .push_opcode(opcodes::all::OP_PUSHNUM_1)
-    .push_opcode(opcodes::all::OP_CHECKMULTISIG)
-    .into_script();
-  assert!(matches!(
-    parse_multisig(&threshold_too_high),
-    Err(Error::InvalidWitness)
-  ));
-}
-
-#[test]
 fn psbt_roles_reject_ordinary_psbt() {
   let address = Address::from_str(SEGWIT_ADDRESS).unwrap().assume_checked();
   let to_spend = create_to_spend(&address, "foo");

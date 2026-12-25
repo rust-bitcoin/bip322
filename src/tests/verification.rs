@@ -1205,3 +1205,44 @@ fn p2pkh_requires_sighash_all() {
     );
   }
 }
+
+#[test]
+fn parse_multisig_enforces_instruction_count_and_threshold() {
+  let secp = Secp256k1::new();
+  let key = PrivateKey::from_wif(WIF_PRIVATE_KEY)
+    .unwrap()
+    .public_key(&secp);
+
+  // Minimum valid multisig: 1-of-1 (exactly 4 instructions).
+  let one_of_one = ScriptBuf::builder()
+    .push_opcode(opcodes::all::OP_PUSHNUM_1)
+    .push_key(&key)
+    .push_opcode(opcodes::all::OP_PUSHNUM_1)
+    .push_opcode(opcodes::all::OP_CHECKMULTISIG)
+    .into_script();
+  let (required, keys) = parse_multisig(&one_of_one).unwrap();
+  assert_eq!((required, keys.len()), (1, 1));
+
+  // Fewer than 4 instructions (3 instructions) is rejected.
+  let too_short = ScriptBuf::builder()
+    .push_opcode(opcodes::all::OP_PUSHNUM_1)
+    .push_opcode(opcodes::all::OP_PUSHNUM_1)
+    .push_opcode(opcodes::all::OP_CHECKMULTISIG)
+    .into_script();
+  assert!(matches!(
+    parse_multisig(&too_short),
+    Err(Error::InvalidWitness)
+  ));
+
+  // Threshold exceeding total keys (2-of-1) is rejected.
+  let threshold_too_high = ScriptBuf::builder()
+    .push_opcode(opcodes::all::OP_PUSHNUM_2)
+    .push_key(&key)
+    .push_opcode(opcodes::all::OP_PUSHNUM_1)
+    .push_opcode(opcodes::all::OP_CHECKMULTISIG)
+    .into_script();
+  assert!(matches!(
+    parse_multisig(&threshold_too_high),
+    Err(Error::InvalidWitness)
+  ));
+}

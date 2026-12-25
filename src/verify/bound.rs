@@ -181,9 +181,14 @@ impl<'a> CommittedLeaf<'a> {
     self.script
   }
 
-  /// The key push of a `<key> OP_CHECKSIG` tapscript leaf, if `self` matches
-  /// that template. Any 32-byte key is bound because the leaf naming it is.
+  /// The key push of a `<key> OP_CHECKSIG` tapscript leaf, if `self` is a
+  /// BIP-342 tapscript matching that template. Any 32-byte key is bound
+  /// because the leaf naming it is.
   pub(crate) fn checksig_key(self) -> Option<TapscriptKey> {
+    if self.version != LeafVersion::TapScript {
+      return None;
+    }
+
     let mut instructions = self.script.instructions_minimal();
     let (
       Some(Ok(Instruction::PushBytes(key))),
@@ -208,5 +213,38 @@ impl<'a> CommittedLeaf<'a> {
       ),
       _ => TapscriptKey::Unknown,
     })
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use bitcoin::taproot::TaprootBuilder;
+
+  #[test]
+  fn committed_leaf_checksig_key_rejects_unknown_leaf_version() {
+    let secp = Secp256k1::new();
+    let keypair = Keypair::from_seckey_slice(&secp, &[1; 32]).unwrap();
+    let (internal_key, _) = XOnlyPublicKey::from_keypair(&keypair);
+    let script = ScriptBuf::builder()
+      .push_x_only_key(&internal_key)
+      .push_opcode(opcodes::all::OP_CHECKSIG)
+      .into_script();
+    let unknown_version = LeafVersion::from_consensus(0xc2).unwrap();
+    let spend_info = TaprootBuilder::new()
+      .add_leaf_with_ver(0, script.clone(), unknown_version)
+      .unwrap()
+      .finalize(&secp, internal_key)
+      .unwrap();
+    let output_key =
+      BoundXOnlyKey::p2tr(&ScriptBuf::new_p2tr_tweaked(spend_info.output_key())).unwrap();
+    let control = spend_info
+      .control_block(&(script.clone(), unknown_version))
+      .unwrap();
+    let committed = TapLeaf::new(control, &script, 1)
+      .commit(output_key)
+      .unwrap();
+
+    assert!(committed.checksig_key().is_none());
   }
 }

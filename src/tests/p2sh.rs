@@ -534,7 +534,7 @@ fn p2sh_small_integer_pass_through_is_not_rejected() {
 }
 
 #[test]
-fn create_bare_p2sh_sets_witness_utxo() {
+fn create_p2sh_psbt_sets_utxo_field() {
   let address = Address::from_str(NESTED_SEGWIT_ADDRESS)
     .unwrap()
     .assume_checked();
@@ -702,7 +702,7 @@ fn oversized_bare_p2sh_redeem_script_is_invalid() {
 
   // A 520-byte redeem script is at the consensus element limit and is accepted
   // structurally (inconclusive because it is not a recognized template).
-  let mut max_redeem = vec![opcodes::all::OP_NOP.to_u8(); MAX_SCRIPT_ELEMENT_SIZE - 520];
+  let mut max_redeem = Vec::with_capacity(MAX_SCRIPT_ELEMENT_SIZE);
   max_redeem.push(opcodes::all::OP_PUSHDATA2.to_u8());
   let payload_len = (MAX_SCRIPT_ELEMENT_SIZE - 5) as u16;
   max_redeem.extend_from_slice(&payload_len.to_le_bytes());
