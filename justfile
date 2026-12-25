@@ -26,6 +26,9 @@ unused:
 coverage:
   cargo llvm-cov
 
+mutants:
+  cargo mutants -f src/verify.rs -f 'src/verify/*.rs' -- --lib
+
 locks:
   #!/usr/bin/env bash
   set -euo pipefail

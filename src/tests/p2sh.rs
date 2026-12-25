@@ -625,6 +625,32 @@ fn oversized_bare_p2sh_redeem_script_is_invalid() {
     verify_full(&address, "foo", tx),
     Verification::Invalid(Error::InvalidWitness)
   ));
+
+  // A 520-byte redeem script is at the consensus element limit and is accepted
+  // structurally (inconclusive because it is not a recognized template).
+  let mut max_redeem = vec![opcodes::all::OP_NOP.to_u8(); MAX_SCRIPT_ELEMENT_SIZE - 520];
+  max_redeem.push(opcodes::all::OP_PUSHDATA2.to_u8());
+  let payload_len = (MAX_SCRIPT_ELEMENT_SIZE - 5) as u16;
+  max_redeem.extend_from_slice(&payload_len.to_le_bytes());
+  max_redeem.extend(std::iter::repeat(0x42).take(usize::from(payload_len)));
+  max_redeem.push(opcodes::all::OP_DROP.to_u8());
+  max_redeem.push(opcodes::all::OP_PUSHNUM_1.to_u8());
+  let max_redeem = ScriptBuf::from_bytes(max_redeem);
+  assert_eq!(max_redeem.len(), MAX_SCRIPT_ELEMENT_SIZE);
+
+  let max_address = Address::p2sh(&max_redeem, bitcoin::Network::Bitcoin).unwrap();
+  let mut max_tx = create_to_sign(
+    &create_to_spend(&max_address, "foo"),
+    None,
+    LockParams::default(),
+  )
+  .unwrap()
+  .unsigned_tx;
+  max_tx.input[0].script_sig = push_only_script(&max_redeem);
+  assert!(matches!(
+    verify_full(&max_address, "foo", max_tx),
+    Verification::Inconclusive
+  ));
 }
 
 /// The data pushes of a push-only scriptSig.
@@ -675,7 +701,7 @@ fn bare_p2sh_multisig_requires_null_dummy_and_sighash_all() {
     Verification::Invalid(Error::InvalidWitness)
   ));
 
-  let mut sighash_none = to_sign;
+  let mut sighash_none = to_sign.clone();
   let mut pushes = pushes;
   *pushes[1].last_mut().unwrap() = EcdsaSighashType::None as u8;
   sighash_none.input[0].script_sig = pushes
@@ -686,6 +712,20 @@ fn bare_p2sh_multisig_requires_null_dummy_and_sighash_all() {
     .into_script();
   assert!(matches!(
     verify_full(&address, "foo", sighash_none),
+    Verification::Invalid(Error::SigHashTypeUnsupported { .. })
+  ));
+
+  // Small-integer opcodes in a P2SH scriptSig must decode to their exact byte
+  // value: OP_2 pushes `[0x02]` (SIGHASH_NONE), not `[0x01]` (SIGHASH_ALL).
+  let mut op2_sig = to_sign;
+  op2_sig.input[0].script_sig = ScriptBuf::builder()
+    .push_opcode(opcodes::OP_0)
+    .push_opcode(opcodes::all::OP_PUSHNUM_2)
+    .push_slice(push_bytes(&pushes[2]))
+    .push_slice(push_bytes(&pushes[3]))
+    .into_script();
+  assert!(matches!(
+    verify_full(&address, "foo", op2_sig),
     Verification::Invalid(Error::SigHashTypeUnsupported { .. })
   ));
 }

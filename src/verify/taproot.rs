@@ -43,7 +43,7 @@ fn parse_taproot_signature(encoded: &[u8]) -> Result<(Signature, TapSighashType)
 /// matches to the interpreter.
 pub(crate) fn verify_p2tr(
   spend: &Spend,
-  output_key: XOnlyPublicKey,
+  output_key: BoundXOnlyKey,
   annex: Option<&[u8]>,
   path: &TaprootPath,
   sighash_cache: &mut SighashCache<&Transaction>,
@@ -104,7 +104,7 @@ pub(crate) fn verify_p2tr(
     return Ok(Some(satisfied));
   }
 
-  match parse_simple_tapscript(tapscript, stack_len, spend.taproot_stack().next())? {
+  match parse_simple_tapscript(leaf, stack_len, spend.taproot_stack().next())? {
     Some(SimpleTapscript::UnknownKey) => Ok(Some(InputVerification::Inconclusive)),
     Some(SimpleTapscript::SingleKey { key, signature }) => {
       let leaf_hash = TapLeafHash::from_script(tapscript, LeafVersion::TapScript);
@@ -128,7 +128,7 @@ pub(crate) fn verify_p2tr(
 
 enum SimpleTapscript<'a> {
   SingleKey {
-    key: XOnlyPublicKey,
+    key: BoundXOnlyKey,
     signature: &'a [u8],
   },
   UnknownKey,
@@ -138,21 +138,11 @@ enum SimpleTapscript<'a> {
 /// BIP-322's required minimal push rules. Unknown key types retain BIP342's
 /// witness-stack semantics.
 fn parse_simple_tapscript<'a>(
-  tapscript: &Script,
+  leaf: CommittedLeaf,
   stack_len: usize,
   first: Option<&'a [u8]>,
 ) -> Result<Option<SimpleTapscript<'a>>> {
-  let mut instructions = tapscript.instructions_minimal();
-  let (
-    Some(Ok(Instruction::PushBytes(key))),
-    Some(Ok(Instruction::Op(opcodes::all::OP_CHECKSIG))),
-    None,
-  ) = (
-    instructions.next(),
-    instructions.next(),
-    instructions.next(),
-  )
-  else {
+  let Some(key) = leaf.checksig_key() else {
     return Ok(None);
   };
 
@@ -162,20 +152,16 @@ fn parse_simple_tapscript<'a>(
   if signature.is_empty() {
     return Err(Error::ScriptNotSatisfied);
   }
-  if key.len() > MAX_SCRIPT_ELEMENT_SIZE {
-    return Err(Error::InvalidWitness);
-  }
-  if key.is_empty() {
-    return Err(Error::ScriptNotSatisfied);
-  }
-  if key.len() != 32 {
-    return Ok(Some(SimpleTapscript::UnknownKey));
-  }
 
-  Ok(Some(SimpleTapscript::SingleKey {
-    key: XOnlyPublicKey::from_slice(key.as_bytes()).map_err(|_| Error::InvalidPublicKey)?,
-    signature,
-  }))
+  match key {
+    TapscriptKey::Oversized => Err(Error::InvalidWitness),
+    TapscriptKey::Empty => Err(Error::ScriptNotSatisfied),
+    TapscriptKey::Unknown => Ok(Some(SimpleTapscript::UnknownKey)),
+    TapscriptKey::Known(key) => Ok(Some(SimpleTapscript::SingleKey {
+      key: key?,
+      signature,
+    })),
+  }
 }
 
 /// Verifies a Schnorr signature over the key path (`leaf_hash` is `None`) or
@@ -185,7 +171,7 @@ fn verify_schnorr(
   annex: Option<&[u8]>,
   leaf_hash: Option<TapLeafHash>,
   encoded_signature: &[u8],
-  key: &XOnlyPublicKey,
+  key: &BoundXOnlyKey,
   sighash_cache: &mut SighashCache<&Transaction>,
 ) -> Result<()> {
   let (signature, sighash_type) = parse_taproot_signature(encoded_signature)?;
@@ -204,13 +190,7 @@ fn verify_schnorr(
     )
     .map_err(|_| Error::ToSignInvalid)?;
 
-  Secp256k1::verification_only()
-    .verify_schnorr(
-      &signature,
-      &Message::from_digest(sighash.to_byte_array()),
-      key,
-    )
-    .context(error::SignatureInvalid)
+  key.verify(&Message::from_digest(sighash.to_byte_array()), &signature)
 }
 
 /// Whether the tapscript contains an OP_SUCCESSx opcode before its first

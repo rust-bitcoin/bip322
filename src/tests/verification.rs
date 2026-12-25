@@ -460,6 +460,20 @@ fn verification_predicates() {
   assert!(!invalid.is_valid());
   assert!(!invalid.is_inconclusive());
   assert!(invalid.is_invalid());
+
+  let program = bitcoin::WitnessProgram::new(bitcoin::WitnessVersion::V2, &[0u8; 32]).unwrap();
+  let unknown = Address::from_witness_program(program, bitcoin::Network::Bitcoin);
+  let to_sign = create_to_sign(
+    &create_to_spend(&unknown, "Hello World"),
+    None,
+    LockParams::default(),
+  )
+  .unwrap()
+  .extract_tx_unchecked_fee_rate();
+  let inconclusive = verify_full(&unknown, "Hello World", to_sign);
+  assert!(!inconclusive.is_valid());
+  assert!(inconclusive.is_inconclusive());
+  assert!(!inconclusive.is_invalid());
 }
 
 #[test]

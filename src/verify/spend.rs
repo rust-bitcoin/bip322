@@ -53,7 +53,7 @@ pub(crate) enum SpendKind<'a> {
   P2wsh(CommittedScript<'a>),
   /// P2TR, with the output key from the spent scriptPubKey.
   P2tr {
-    output_key: XOnlyPublicKey,
+    output_key: BoundXOnlyKey,
     annex: Option<&'a [u8]>,
     path: TaprootPath<'a>,
   },
@@ -88,12 +88,7 @@ impl<'a> Spend<'a> {
       if !txin.script_sig.is_empty() {
         return Err(Error::ToSignInvalid);
       }
-      witness_kind(
-        &txin.witness,
-        version,
-        &script_pubkey.as_bytes()[2..],
-        false,
-      )?
+      witness_kind(&txin.witness, version, script_pubkey, false)?
     } else if script_pubkey.is_p2sh() {
       p2sh_kind(txin, script_pubkey)?
     } else if !txin.witness.is_empty() {
@@ -214,9 +209,10 @@ impl<'a> Spend<'a> {
 fn witness_kind<'a>(
   witness: &'a Witness,
   version: WitnessVersion,
-  program: &'a [u8],
+  script: &'a Script,
   nested: bool,
 ) -> Result<SpendKind<'a>> {
+  let program = &script.as_bytes()[2..];
   match (nested, version, program.len()) {
     (_, WitnessVersion::V0, 20) => {
       if witness.is_empty() {
@@ -244,16 +240,16 @@ fn witness_kind<'a>(
       Ok(SpendKind::P2wsh(witness_script))
     }
     (_, WitnessVersion::V0, _) => Err(Error::ToSignInvalid),
-    (false, WitnessVersion::V1, 32) => taproot_kind(witness, program),
+    (false, WitnessVersion::V1, 32) => taproot_kind(witness, script),
     _ => Ok(SpendKind::UnknownWitness),
   }
 }
 
 /// Splits a Taproot witness into its annex and spending path.
-fn taproot_kind<'a>(witness: &'a Witness, program: &[u8]) -> Result<SpendKind<'a>> {
+fn taproot_kind<'a>(witness: &'a Witness, script_pubkey: &Script) -> Result<SpendKind<'a>> {
   use bitcoin::taproot::ControlBlock;
 
-  let output_key = XOnlyPublicKey::from_slice(program).map_err(|_| Error::InvalidPublicKey)?;
+  let output_key = BoundXOnlyKey::p2tr(script_pubkey)?;
 
   let annex = witness
     .last()
@@ -327,12 +323,7 @@ fn p2sh_kind<'a>(txin: &'a TxIn, script_pubkey: &Script) -> Result<SpendKind<'a>
     if txin.script_sig != push_only_script(redeem_script.script()) {
       return Err(Error::ToSignInvalid);
     }
-    return witness_kind(
-      &txin.witness,
-      version,
-      &redeem_script.script().as_bytes()[2..],
-      true,
-    );
+    return witness_kind(&txin.witness, version, redeem_script.script(), true);
   }
 
   if !txin.witness.is_empty() {

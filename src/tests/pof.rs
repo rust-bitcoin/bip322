@@ -677,14 +677,65 @@ fn transaction_weight_is_enforced_for_full_and_pof() {
     Verification::Invalid(Error::ToSignInvalid)
   ));
 
-  let (address, mut pof) = pof_with_p2wpkh_challenge(&[pof_p2tr_proof_input()]);
-  pof.inputs[1]
+  let (address, pof) = pof_with_p2wpkh_challenge(&[pof_p2tr_proof_input()]);
+
+  // Extracted to_sign exceeding Weight::MAX_BLOCK is rejected as ToSignInvalid.
+  let mut oversized_pof = pof.clone();
+  oversized_pof.inputs[1]
     .final_script_witness
     .as_mut()
     .unwrap()
     .push(vec![0; 4_000_000]);
   assert!(matches!(
-    verify_pof(&address, POF_P2TR_MESSAGE, pof),
+    verify_pof(&address, POF_P2TR_MESSAGE, oversized_pof),
+    Verification::Invalid(Error::ToSignInvalid)
+  ));
+
+  // Extracted to_sign at exactly Weight::MAX_BLOCK passes the weight check
+  // (failing later on witness structure rather than ToSignInvalid).
+  let mut exact_pof = pof.clone();
+  let base_weight = exact_pof.clone().extract_tx_unchecked_fee_rate().weight();
+  // Adding one witness item of length L >= 0x10000 adds (5 + L) witness bytes
+  // = (5 + L) weight units.
+  let extra_wu = (bitcoin::Weight::MAX_BLOCK - base_weight).to_wu() as usize;
+  exact_pof.inputs[1]
+    .final_script_witness
+    .as_mut()
+    .unwrap()
+    .push(vec![0; extra_wu - 5]);
+  assert_eq!(
+    exact_pof.clone().extract_tx_unchecked_fee_rate().weight(),
+    bitcoin::Weight::MAX_BLOCK
+  );
+  assert!(matches!(
+    verify_pof(&address, POF_P2TR_MESSAGE, exact_pof),
+    Verification::Invalid(Error::InvalidWitness)
+  ));
+
+  // unsigned_tx weight is enforced independently before extraction even when
+  // final_script_sig clears the inflated script_sig during extraction.
+  let base_unsigned_bytes = bitcoin::consensus::serialize(&pof.unsigned_tx).len();
+  // Non-witness bytes have weight 4 each; replacing the 1-byte empty scriptSig
+  // length with a 5-byte CompactSize + L bytes adds (4 + L) base bytes.
+  let max_bytes = (bitcoin::Weight::MAX_BLOCK.to_wu() / 4) as usize;
+  let exact_script_len = max_bytes - base_unsigned_bytes - 4;
+
+  let mut exact_unsigned = pof.clone();
+  exact_unsigned.unsigned_tx.input[0].script_sig = ScriptBuf::from_bytes(vec![0; exact_script_len]);
+  exact_unsigned.inputs[0].final_script_sig = Some(ScriptBuf::new());
+  assert_eq!(
+    exact_unsigned.unsigned_tx.weight(),
+    bitcoin::Weight::MAX_BLOCK
+  );
+  assert_valid(verify_pof(&address, POF_P2TR_MESSAGE, exact_unsigned));
+
+  let mut over_unsigned = pof;
+  over_unsigned.unsigned_tx.input[0].script_sig =
+    ScriptBuf::from_bytes(vec![0; exact_script_len + 1]);
+  over_unsigned.inputs[0].final_script_sig = Some(ScriptBuf::new());
+  assert!(over_unsigned.unsigned_tx.weight() > bitcoin::Weight::MAX_BLOCK);
+  assert!(matches!(
+    verify_pof(&address, POF_P2TR_MESSAGE, over_unsigned),
     Verification::Invalid(Error::ToSignInvalid)
   ));
 }
@@ -699,12 +750,37 @@ fn excessive_pof_input_count_is_inconclusive() {
   }
 
   let (address, mut psbt) = pof_with_p2wpkh_challenge(&[pof_p2tr_proof_input()]);
-  for vout in 1..1024 {
+  for vout in 1..1023 {
     let mut txin = psbt.unsigned_tx.input[1].clone();
     txin.previous_output.vout = vout;
     psbt.unsigned_tx.input.push(txin);
     psbt.inputs.push(psbt.inputs[1].clone());
   }
+  assert_eq!(psbt.unsigned_tx.input.len(), MAX_PROOF_INPUTS);
+
+  // At exactly MAX_PROOF_INPUTS, the bound does not trigger Inconclusive: a
+  // structurally malformed proof (two outputs) is rejected as Invalid.
+  let mut exact_malformed = psbt.clone();
+  exact_malformed
+    .unsigned_tx
+    .output
+    .push(exact_malformed.unsigned_tx.output[0].clone());
+  exact_malformed
+    .outputs
+    .push(exact_malformed.outputs[0].clone());
+  assert!(matches!(
+    verify_pof_encoded(SEGWIT_ADDRESS, POF_P2TR_MESSAGE, &encoded(&exact_malformed)),
+    Verification::Invalid(Error::ToSignInvalid)
+  ));
+  assert!(matches!(
+    verify_pof(&address, POF_P2TR_MESSAGE, exact_malformed),
+    Verification::Invalid(Error::ToSignInvalid)
+  ));
+
+  let mut txin = psbt.unsigned_tx.input[1].clone();
+  txin.previous_output.vout = 1023;
+  psbt.unsigned_tx.input.push(txin);
+  psbt.inputs.push(psbt.inputs[1].clone());
   assert_eq!(psbt.unsigned_tx.input.len(), MAX_PROOF_INPUTS + 1);
 
   assert!(matches!(
