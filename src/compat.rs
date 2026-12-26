@@ -29,10 +29,13 @@ use bitcoin::secp256k1::ecdsa::{RecoverableSignature, RecoveryId};
 /// of Base64 leaves generous headroom without allocating large buffers.
 const MAX_P2SH_SIMPLE_ENCODED_SIZE: usize = 1024;
 
-/// Decodes a Base64-encoded (unprefixed or `smp`-prefixed) non-standard
-/// P2SH-P2WPKH simple witness (such as Xverse `signMessage` output with
-/// `protocol: "BIP322"` on a `3...` address) and upgrades it to a
-/// spec-compliant [`Proof::Full`].
+/// Decodes an unprefixed Base64-encoded non-standard P2SH-P2WPKH simple
+/// witness (such as Xverse `signMessage` output with `protocol: "BIP322"` on
+/// a `3...` address) and upgrades it to a spec-compliant [`Proof::Full`].
+///
+/// Explicit BIP-322 prefixes (`smp`, `ful`, `pof`) are rejected with
+/// [`Error::SignatureVariantMismatch`] because prefixed signatures follow
+/// strict BIP-322 v2.2.0 rules (Xverse emits unprefixed Base64).
 ///
 /// The returned proof formats with the canonical `ful` prefix via
 /// `.to_string()`. This performs structural checks only — call
@@ -93,9 +96,9 @@ pub fn upgrade_p2sh_simple_witness_to_full(
   Ok(Proof::Full(to_sign))
 }
 
-/// Verifies a Base64-encoded (unprefixed or `smp`-prefixed) non-standard
-/// P2SH-P2WPKH simple witness — for example Xverse `signMessage` output with
-/// `protocol: "BIP322"` on a `3...` address.
+/// Verifies an unprefixed Base64-encoded non-standard P2SH-P2WPKH simple
+/// witness — for example Xverse `signMessage` output with `protocol: "BIP322"`
+/// on a `3...` address. Explicit `smp`/`ful`/`pof` prefixes are rejected.
 pub fn verify_p2sh_simple(
   address: &Address,
   message: impl AsRef<[u8]>,
@@ -142,13 +145,15 @@ pub fn verify_bip137(
     });
   }
 
-  let bytes = match general_purpose::STANDARD
-    .decode(payload)
-    .context(error::SignatureDecode { signature: payload })
-  {
-    Ok(bytes) => bytes,
-    Err(error) => return Verification::Invalid(error),
-  };
+  let bytes =
+    match general_purpose::STANDARD
+      .decode(payload)
+      .with_context(|_| error::SignatureDecode {
+        signature: error::truncate_for_error(payload),
+      }) {
+      Ok(bytes) => bytes,
+      Err(error) => return Verification::Invalid(error),
+    };
 
   verify_bip137_bytes(address, message, &bytes)
 }
@@ -203,48 +208,68 @@ pub fn verify(
   if signature.starts_with(SIMPLE_SIGNATURE_PREFIX)
     || signature.starts_with(FULL_SIGNATURE_PREFIX)
     || signature.starts_with(POF_SIGNATURE_PREFIX)
+    || has_base64_psbt_magic(signature)
   {
     return crate::verify(address, message, signature);
   }
 
-  if signature.len() <= MAX_POF_ENCODED_SIZE {
-    if let Ok(bytes) = general_purpose::STANDARD.decode(signature) {
-      if bytes.starts_with(b"psbt\xff") {
-        return (
-          Variant::ProofOfFunds,
-          verify_pof(address, message, signature),
-        );
-      }
-
-      if bytes.len() == 65 && (27..=42).contains(&bytes[0]) {
-        return (
-          Variant::Legacy,
-          verify_bip137_bytes(address, message, &bytes),
-        );
-      }
-
-      if verify::is_exact_transaction(&bytes) {
-        return (Variant::Full, verify_full(address, message, signature));
-      }
-
-      return match verify::decode::decode_witness_bytes(address, &bytes) {
-        Ok(Some(witness)) => {
-          let verdict = if address.script_pubkey().is_p2sh() && witness.len() == 2 {
-            verify_p2sh_simple_witness(address, message, &witness)
-          } else {
-            verify_witness(address, message, &witness)
-          };
-          (Variant::Simple, verdict)
-        }
-        Ok(None) => (Variant::Simple, Verification::Inconclusive),
-        Err(error) => (Variant::Simple, Verification::Invalid(error)),
-      };
-    }
+  if signature.len() > MAX_ENCODED_SIZE {
+    return (Variant::Simple, Verification::Invalid(Error::ToSignInvalid));
   }
 
-  // Malformed base64 or oversized text: report through the strict simple
-  // decoder for consistent errors.
-  (Variant::Simple, verify_simple(address, message, signature))
+  let bytes = match general_purpose::STANDARD.decode(signature) {
+    Ok(bytes) => bytes,
+    Err(source) => {
+      return (
+        Variant::Simple,
+        Verification::Invalid(Error::SignatureDecode {
+          source,
+          signature: error::truncate_for_error(signature),
+        }),
+      );
+    }
+  };
+
+  if bytes.len() == 65
+    && (27..=42).contains(&bytes[0])
+    && !verify::preflight::is_exact_witness(&bytes)
+  {
+    return (
+      Variant::Legacy,
+      verify_bip137_bytes(address, message, &bytes),
+    );
+  }
+
+  if bytes.len() <= MAX_ENCODING_SIZE && verify::preflight::is_exact_non_empty_transaction(&bytes) {
+    let verdict = match verify::decode::decode_tx_bytes(address, &bytes, signature) {
+      Ok(Some(to_sign)) => verify_transaction(address, message, &to_sign),
+      Ok(None) => Verification::Inconclusive,
+      Err(error) => Verification::Invalid(error),
+    };
+    return (Variant::Full, verdict);
+  }
+
+  if address.script_pubkey().is_p2sh() {
+    let verdict = match verify::decode::witness_from_bytes(&bytes) {
+      Ok(witness) if witness.len() == 2 => verify_p2sh_simple_witness(address, message, &witness),
+      Ok(_) => Verification::Invalid(Error::SimpleFormatUnsupported {
+        address: address.to_string(),
+      }),
+      Err(error) => Verification::Invalid(error),
+    };
+    return (Variant::Simple, verdict);
+  }
+
+  if let Err(error) = require_simple_format(address) {
+    return (Variant::Simple, Verification::Invalid(error));
+  }
+
+  let verdict = match verify::decode::decode_witness_bytes(address, &bytes) {
+    Ok(Some(witness)) => verify_witness(address, message, &witness),
+    Ok(None) => Verification::Inconclusive,
+    Err(error) => Verification::Invalid(error),
+  };
+  (Variant::Simple, verdict)
 }
 
 fn verify_bip137_checked(address: &Address, message: &[u8], signature: &[u8]) -> Result<()> {
@@ -333,7 +358,9 @@ fn verify_bip137_checked(address: &Address, message: &[u8], signature: &[u8]) ->
 }
 
 fn decode_p2sh_simple_witness(signature: &str) -> Result<Witness> {
-  let payload = strip_variant_prefix(signature, SIMPLE_SIGNATURE_PREFIX)?;
+  // Reject explicit BIP-322 prefixes (`smp`/`ful`/`pof`): prefixed signatures
+  // are governed by strict BIP-322 v2.2.0 (Xverse emits unprefixed Base64).
+  let payload = strip_variant_prefix(signature, "unprefixed")?;
   if payload.len() > MAX_P2SH_SIMPLE_ENCODED_SIZE {
     return Err(Error::EncodedSignatureTooLong {
       length: payload.len(),
@@ -342,6 +369,8 @@ fn decode_p2sh_simple_witness(signature: &str) -> Result<Witness> {
   }
   let bytes = general_purpose::STANDARD
     .decode(payload)
-    .context(error::SignatureDecode { signature: payload })?;
+    .with_context(|_| error::SignatureDecode {
+      signature: error::truncate_for_error(payload),
+    })?;
   verify::decode::witness_from_bytes(&bytes)
 }

@@ -199,10 +199,11 @@ pub fn verify_pof(address: &Address, message: impl AsRef<[u8]>, to_sign: &str) -
 ///   respectively (mismatched or malformed payloads are `Invalid` for that
 ///   variant, never retried as another variant).
 /// - Unprefixed payloads are classified by structure: PSBT magic selects
-///   Proof of Funds, a 65-byte BIP-137 P2PKH header (`27..=34`) selects
-///   Legacy, an exact consensus `Transaction` selects Full, and everything
-///   else is verified as a Simple witness (matching BIP-322's backwards-compat
-///   guidance).
+///   Proof of Funds, a 65-byte BIP-137 header (`27..=42`, not an exact
+///   witness) selects Legacy (where strict verification rejects SegWit flags
+///   `35..=42` with [`Error::InvalidRecoveryFlag`]), an exact consensus
+///   `Transaction` selects Full, and everything else is verified as a Simple
+///   witness (matching BIP-322's backwards-compat guidance).
 ///
 /// For non-standard wallet encodings (such as Xverse P2SH-P2WPKH simple
 /// witnesses or BIP-137 SegWit flags `35..=42`), see [`crate::compat::verify`].
@@ -221,51 +222,56 @@ pub fn verify(
   if signature.starts_with(FULL_SIGNATURE_PREFIX) {
     return (Variant::Full, verify_full(address, message, signature));
   }
-  if signature.starts_with(POF_SIGNATURE_PREFIX) {
+  if signature.starts_with(POF_SIGNATURE_PREFIX) || has_base64_psbt_magic(signature) {
     return (
       Variant::ProofOfFunds,
       verify_pof(address, message, signature),
     );
   }
 
-  if signature.len() <= MAX_POF_ENCODED_SIZE {
-    if let Ok(bytes) = general_purpose::STANDARD.decode(signature) {
-      if bytes.starts_with(b"psbt\xff") {
-        return (
-          Variant::ProofOfFunds,
-          verify_pof(address, message, signature),
-        );
-      }
-      if bytes.len() == 65 && (27..=34).contains(&bytes[0]) {
-        return (Variant::Legacy, verify_legacy(address, message, signature));
-      }
-      if is_exact_transaction(&bytes) {
-        return (Variant::Full, verify_full(address, message, signature));
-      }
+  if signature.len() > MAX_ENCODED_SIZE {
+    return (Variant::Simple, Verification::Invalid(Error::ToSignInvalid));
+  }
+
+  let bytes = match general_purpose::STANDARD.decode(signature) {
+    Ok(bytes) => bytes,
+    Err(source) => {
+      return (
+        Variant::Simple,
+        Verification::Invalid(Error::SignatureDecode {
+          source,
+          signature: error::truncate_for_error(signature),
+        }),
+      );
     }
+  };
+
+  if bytes.len() == 65 && (27..=42).contains(&bytes[0]) && !preflight::is_exact_witness(&bytes) {
+    return (
+      Variant::Legacy,
+      verify_legacy_bytes(address, message, &bytes),
+    );
   }
 
-  (Variant::Simple, verify_simple(address, message, signature))
-}
-
-/// Whether `bytes` is an exact consensus encoding of a non-empty transaction.
-/// Uses unbounded-item-count preflight (which still bounds byte lengths) so
-/// over-limit witnesses still classify as Full and get their spec verdict.
-pub(crate) fn is_exact_transaction(bytes: &[u8]) -> bool {
-  if bytes.len() > MAX_ENCODING_SIZE
-    || !matches!(
-      preflight::transaction_with_limit(bytes, None),
-      preflight::Check::Valid(())
-    )
-  {
-    return false;
+  if bytes.len() <= MAX_ENCODING_SIZE && preflight::is_exact_non_empty_transaction(&bytes) {
+    let verdict = match decode_tx_bytes(address, &bytes, signature) {
+      Ok(Some(to_sign)) => verify_transaction(address, message, &to_sign),
+      Ok(None) => Verification::Inconclusive,
+      Err(error) => Verification::Invalid(error),
+    };
+    return (Variant::Full, verdict);
   }
 
-  let mut reader = bytes;
-  matches!(
-    Transaction::consensus_decode_from_finite_reader(&mut reader),
-    Ok(tx) if reader.is_empty() && !tx.input.is_empty() && !tx.output.is_empty()
-  )
+  if let Err(error) = require_simple_format(address) {
+    return (Variant::Simple, Verification::Invalid(error));
+  }
+
+  let verdict = match decode_witness_bytes(address, &bytes) {
+    Ok(Some(witness)) => verify_witness(address, message, &witness),
+    Ok(None) => Verification::Inconclusive,
+    Err(error) => Verification::Invalid(error),
+  };
+  (Variant::Simple, verdict)
 }
 
 /// Verifies a decoded BIP-322 simple [`Witness`].
@@ -282,15 +288,13 @@ pub fn verify_witness(
     return Verification::Invalid(error);
   }
 
-  let to_sign = match create_to_sign_tx(
+  let to_sign = create_to_sign_tx(
     &create_to_spend(address, &message),
     ScriptBuf::new(),
     signature.clone(),
     LockParams::default(),
-  ) {
-    Ok(tx) => tx,
-    Err(error) => return Verification::Invalid(error),
-  };
+  )
+  .expect("to_spend from create_to_spend is valid");
 
   verify_transaction(address, message, &to_sign)
 }
@@ -413,7 +417,7 @@ pub fn verify_psbt(address: &Address, message: impl AsRef<[u8]>, psbt: &Psbt) ->
   let has_non_witness: Vec<bool> = (0..unsigned_tx.input.len())
     .map(|index| resolver.has_non_witness(index))
     .collect();
-  let to_sign = psbt.clone().extract_tx_unchecked_fee_rate();
+  let to_sign = extract_tx_from_ref(psbt);
   if to_sign.weight() > bitcoin::Weight::MAX_BLOCK {
     return Verification::Invalid(Error::ToSignInvalid);
   }

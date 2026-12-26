@@ -37,7 +37,7 @@ pub fn finalize_bip322_psbt(mut psbt: Psbt) -> Result<Proof> {
   }
 
   if psbt.unsigned_tx.input.len() > 1 {
-    validate_weight(&psbt.clone().extract_tx_unchecked_fee_rate())?;
+    validate_weight(&extract_tx_from_ref(&psbt))?;
     // A proof of funds is encoded as the finalized PSBT itself.
     return Ok(Proof::ProofOfFunds(psbt));
   }
@@ -104,10 +104,19 @@ fn finalize_p2sh_p2wpkh(input: &mut bitcoin::psbt::Input, challenge: &ScriptBuf)
 /// Finalizes one input against the script pubkey it spends.
 fn finalize_input(psbt: &mut Psbt, index: usize, challenge: &ScriptBuf) -> Result<()> {
   // Accept inputs an external wallet or signer has already finalized.
-  if psbt.inputs[index].final_script_sig.is_some()
-    || psbt.inputs[index].final_script_witness.is_some()
-  {
-    if !psbt.inputs[index].partial_sigs.is_empty() || psbt.inputs[index].tap_key_sig.is_some() {
+  let has_final_script_sig = psbt.inputs[index]
+    .final_script_sig
+    .as_ref()
+    .is_some_and(|s| !s.is_empty());
+  let has_final_witness = psbt.inputs[index]
+    .final_script_witness
+    .as_ref()
+    .is_some_and(|w| !w.is_empty());
+  if has_final_script_sig || has_final_witness {
+    if !psbt.inputs[index].partial_sigs.is_empty()
+      || psbt.inputs[index].tap_key_sig.is_some()
+      || !psbt.inputs[index].tap_script_sigs.is_empty()
+    {
       return Err(Error::ToSignInvalid);
     }
     clear_non_final_fields(&mut psbt.inputs[index]);

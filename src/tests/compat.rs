@@ -243,7 +243,7 @@ fn bip137_segwit_and_p2pkh_flags_verify_in_compat_and_not_strict_legacy() {
 }
 
 #[test]
-fn compat_verify_encoded_handles_all_four_families_and_network_checking() {
+fn compat_verify_handles_all_four_families_and_edge_cases() {
   let segwit = addr(SEGWIT_ADDRESS);
   let legacy_addr = addr(LEGACY_ADDRESS);
   let xverse_p2sh = addr(XVERSE_P2SH_ADDRESS);
@@ -275,10 +275,37 @@ fn compat_verify_encoded_handles_all_four_families_and_network_checking() {
   assert_eq!(variant, Variant::Simple);
   assert_valid(verdict);
 
-  // Explicit `smp` prefix on P2SH still respects the strict BIP-322 prefix contract
-  // (no silent fallback to non-standard formats on an explicit BIP-322 prefix).
+  // Explicit BIP-322 prefixes are rejected by compat::verify_p2sh_simple /
+  // upgrade_p2sh_simple_to_full and verified strictly by compat::verify.
   let prefixed_smp = format!("smp{XVERSE_P2SH_SIMPLE_WITNESS}");
   assert!(compat::verify(&xverse_p2sh, "hello", &prefixed_smp)
     .1
     .is_invalid());
+  assert!(matches!(
+    compat::upgrade_p2sh_simple_to_full(&xverse_p2sh, "hello", &prefixed_smp),
+    Err(Error::SignatureVariantMismatch { .. })
+  ));
+  assert!(matches!(
+    compat::verify_p2sh_simple(&xverse_p2sh, "hello", &prefixed_smp),
+    Verification::Invalid(Error::SignatureVariantMismatch { .. })
+  ));
+
+  // Uncompressed public key in witness[1] is rejected cleanly.
+  let mut uncomp_key = pk(NESTED_SEGWIT_WIF_PRIVATE_KEY);
+  uncomp_key.compressed = false;
+  let mut uncomp_witness = Witness::new();
+  uncomp_witness.push([0u8; 71]);
+  uncomp_witness.push(uncomp_key.public_key(&Secp256k1::new()).to_bytes());
+  assert!(matches!(
+    compat::upgrade_p2sh_simple_witness_to_full(&xverse_p2sh, "hello", &uncomp_witness),
+    Err(Error::UncompressedPublicKey { .. })
+  ));
+
+  // Malformed Base64 on a P2SH address reports SignatureDecode, not SimpleFormatUnsupported.
+  let (variant, verdict) = compat::verify(&xverse_p2sh, "hello", "not-base64!!!");
+  assert_eq!(variant, Variant::Simple);
+  assert!(matches!(
+    verdict,
+    Verification::Invalid(Error::SignatureDecode { .. })
+  ));
 }

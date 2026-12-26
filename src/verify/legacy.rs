@@ -57,23 +57,40 @@ fn verify_legacy_checked(
 }
 
 /// Decodes and validates the structure of a Base64-encoded BIP-137 P2PKH
-/// signature (65 bytes, recovery flag `27..=34`).
+/// signature (65 bytes, recovery flag `27..=34`), rejecting BIP-322 prefixes.
 pub(crate) fn decode_legacy_signature(signature: &str) -> Result<MessageSignature> {
+  let payload = strip_variant_prefix(signature, "legacy")?;
+
   // A BIP-137 signature is always 65 bytes, so anything longer than its
   // Base64 encoding is malformed. Reject it before allocating the decoded
   // buffer.
-  if signature.len() > MAX_LEGACY_ENCODED_SIZE {
+  if payload.len() > MAX_LEGACY_ENCODED_SIZE {
     return Err(Error::EncodedSignatureTooLong {
-      length: signature.len(),
+      length: payload.len(),
       max: MAX_LEGACY_ENCODED_SIZE,
     });
   }
 
   let signature_bytes = general_purpose::STANDARD
-    .decode(signature)
-    .context(error::SignatureDecode { signature })?;
+    .decode(payload)
+    .with_context(|_| error::SignatureDecode {
+      signature: error::truncate_for_error(payload),
+    })?;
 
   decode_legacy_bytes(&signature_bytes)
+}
+
+/// Verifies raw bytes as a strict BIP-137 P2PKH signature (65 bytes, recovery
+/// flag `27..=34`).
+pub(crate) fn verify_legacy_bytes(
+  address: &Address,
+  message: impl AsRef<[u8]>,
+  bytes: &[u8],
+) -> Verification {
+  match decode_legacy_bytes(bytes) {
+    Ok(signature) => verify_legacy_signature(address, message, &signature),
+    Err(error) => Verification::Invalid(error),
+  }
 }
 
 /// Decodes 65 raw BIP-137 P2PKH signature bytes (recovery flag `27..=34`).

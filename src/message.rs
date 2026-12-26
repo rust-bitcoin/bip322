@@ -326,13 +326,26 @@ pub(crate) fn signed_msg_hash_bytes(message: impl AsRef<[u8]>) -> bitcoin::hashe
   bitcoin::hashes::sha256d::Hash::from_engine(engine)
 }
 
+/// Whether `encoded` begins with Base64-encoded PSBT magic (`b"psbt\xff"`),
+/// checked on the stack from the first 8 characters without allocating.
+pub(crate) fn has_base64_psbt_magic(encoded: &str) -> bool {
+  let Some(prefix) = encoded.as_bytes().get(..8) else {
+    return false;
+  };
+  let mut decoded = [0u8; 6];
+  matches!(
+    general_purpose::STANDARD.decode_slice(prefix, &mut decoded),
+    Ok(6) if decoded.starts_with(b"psbt\xff")
+  )
+}
+
 /// Strips the variant prefix from an encoded proof and decodes the base64
 /// payload, returning both the payload text and its bytes. `context` builds
-/// the decode error from the payload text.
+/// the decode error from the truncated payload text.
 pub(crate) fn decode_payload<'a, C>(
   encoded: &'a str,
   prefix: &str,
-  context: impl FnOnce(&'a str) -> C,
+  context: impl FnOnce(String) -> C,
 ) -> Result<(&'a str, Vec<u8>)>
 where
   C: snafu::IntoError<Error, Source = base64::DecodeError>,
@@ -340,7 +353,7 @@ where
   let payload = strip_variant_prefix(encoded, prefix)?;
   let bytes = general_purpose::STANDARD
     .decode(payload)
-    .context(context(payload))?;
+    .with_context(|_| context(error::truncate_for_error(payload)))?;
   Ok((payload, bytes))
 }
 

@@ -1,7 +1,11 @@
 use {super::*, rand::RngCore};
 
-#[allow(unused_imports)]
-use crate::sign::*;
+use crate::sign::{
+  create_message_signature_p2pkh, create_message_signature_p2sh_multisig,
+  create_message_signature_p2sh_p2wpkh, create_message_signature_p2sh_p2wsh,
+  create_message_signature_p2wpkh, create_message_signature_p2wsh,
+  create_message_signature_taproot,
+};
 
 mod codeseparator;
 mod compat;

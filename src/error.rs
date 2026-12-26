@@ -108,3 +108,17 @@ pub enum Error {
   #[snafu(display("Proof exceeds local resource limits"))]
   ResourceLimit,
 }
+
+/// Bounds attacker-supplied text embedded in decode errors so malformed
+/// multi-megabyte inputs cannot bloat error strings or logs.
+pub(crate) fn truncate_for_error(input: &str) -> String {
+  const MAX_LEN: usize = 256;
+  if input.len() <= MAX_LEN {
+    return input.to_owned();
+  }
+  let mut end = MAX_LEN;
+  while !input.is_char_boundary(end) {
+    end -= 1;
+  }
+  format!("{}... ({} bytes)", &input[..end], input.len())
+}

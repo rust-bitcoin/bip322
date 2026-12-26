@@ -148,8 +148,9 @@ impl Proof {
   /// variant. For unprefixed strings, classification is structural and
   /// deterministic (never trial-and-error verification):
   /// 1. PSBT magic (`psbt\xff`) -> [`Variant::ProofOfFunds`].
-  /// 2. Exactly 65 bytes with a BIP-137 P2PKH recovery flag (`27..=34`) ->
-  ///    [`Variant::Legacy`].
+  /// 2. Exactly 65 bytes with a BIP-137 recovery flag (`27..=42`, not an exact
+  ///    witness) -> [`Variant::Legacy`] (rejecting SegWit flags `35..=42` with
+  ///    [`Error::InvalidRecoveryFlag`]).
   /// 3. An exact consensus-encoded transaction -> [`Variant::Full`].
   /// 4. Otherwise decoded as a consensus `Witness` -> [`Variant::Simple`]
   ///    (or the corresponding decode error).
@@ -168,27 +169,28 @@ impl Proof {
       }
     }
 
-    if encoded.len() > MAX_POF_ENCODED_SIZE {
-      return Err(Error::ResourceLimit);
+    if has_base64_psbt_magic(encoded) {
+      return Self::from_base64_for_variant(encoded, Variant::ProofOfFunds);
     }
 
-    let label = if encoded.len() <= 128 {
-      encoded
-    } else {
-      "<long base64 input>"
-    };
+    if encoded.len() > MAX_ENCODED_SIZE {
+      return Err(Error::ToSignInvalid);
+    }
+
     let bytes = general_purpose::STANDARD
       .decode(encoded)
-      .context(error::SignatureDecode { signature: label })?;
+      .with_context(|_| error::SignatureDecode {
+        signature: error::truncate_for_error(encoded),
+      })?;
 
-    if bytes.starts_with(b"psbt\xff") {
-      return verify::decode::psbt_from_bytes(&bytes).map(Proof::ProofOfFunds);
-    }
-
-    if bytes.len() == 65 && (27..=34).contains(&bytes[0]) {
+    if bytes.len() == 65
+      && (27..=42).contains(&bytes[0])
+      && !verify::preflight::is_exact_witness(&bytes)
+    {
       return decode_legacy_bytes(&bytes).map(Proof::Legacy);
     }
-    if verify::is_exact_transaction(&bytes) {
+    if bytes.len() <= MAX_ENCODING_SIZE && verify::preflight::is_exact_non_empty_transaction(&bytes)
+    {
       return verify::decode::transaction_from_bytes(&bytes).map(Proof::Full);
     }
 
@@ -211,31 +213,31 @@ impl Proof {
         }
         let bytes = general_purpose::STANDARD
           .decode(payload)
-          .context(error::SignatureDecode { signature: payload })?;
+          .with_context(|_| error::SignatureDecode {
+            signature: error::truncate_for_error(payload),
+          })?;
         verify::decode::witness_from_bytes(&bytes).map(Proof::Simple)
       }
       Variant::Full => {
         if payload.len() > MAX_ENCODED_SIZE {
           return Err(Error::ToSignInvalid);
         }
-        let bytes =
-          general_purpose::STANDARD
-            .decode(payload)
-            .context(error::TransactionBase64Decode {
-              transaction: payload,
-            })?;
+        let bytes = general_purpose::STANDARD
+          .decode(payload)
+          .with_context(|_| error::TransactionBase64Decode {
+            transaction: error::truncate_for_error(payload),
+          })?;
         verify::decode::transaction_from_bytes(&bytes).map(Proof::Full)
       }
       Variant::ProofOfFunds => {
         if payload.len() > MAX_POF_ENCODED_SIZE {
           return Err(Error::ResourceLimit);
         }
-        let bytes =
-          general_purpose::STANDARD
-            .decode(payload)
-            .context(error::TransactionBase64Decode {
-              transaction: payload,
-            })?;
+        let bytes = general_purpose::STANDARD
+          .decode(payload)
+          .with_context(|_| error::TransactionBase64Decode {
+            transaction: error::truncate_for_error(payload),
+          })?;
         verify::decode::psbt_from_bytes(&bytes).map(Proof::ProofOfFunds)
       }
       Variant::Legacy => {
@@ -247,7 +249,9 @@ impl Proof {
         }
         let bytes = general_purpose::STANDARD
           .decode(payload)
-          .context(error::SignatureDecode { signature: payload })?;
+          .with_context(|_| error::SignatureDecode {
+            signature: error::truncate_for_error(payload),
+          })?;
         decode_legacy_bytes(&bytes).map(Proof::Legacy)
       }
     }

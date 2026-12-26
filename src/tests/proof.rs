@@ -179,7 +179,7 @@ fn sixty_five_byte_witness_and_legacy_are_disambiguated() {
 }
 
 #[test]
-fn verify_encoded_detects_variants_and_rejects_cross_format_confusion() {
+fn verify_detects_variants_and_rejects_cross_format_confusion() {
   let segwit = addr(SEGWIT_ADDRESS);
   let taproot = addr(TAPROOT_ADDRESS);
   let legacy_addr = addr(LEGACY_ADDRESS);
@@ -258,7 +258,7 @@ fn verify_encoded_detects_variants_and_rejects_cross_format_confusion() {
 }
 
 #[test]
-fn verify_encoded_preserves_inconclusive_for_unknown_and_over_limit() {
+fn verify_preserves_inconclusive_for_unknown_and_over_limit() {
   let unknown_segwit = "bc1zw508d6qejxtdg4y5r3zarvaryvaxxpcs";
   let (variant, verdict) = verify(&addr(unknown_segwit), "hello", "AQEA");
   assert_eq!(variant, Variant::Simple);
@@ -493,6 +493,153 @@ fn psbt_front_door_sets_0x09_and_finalizer_handles_external_finalization() {
     finalize_bip322_psbt(signed_psbt),
     Err(Error::ToSignInvalid)
   ));
+
+  // Empty placeholder final_script_witness is not treated as finalized.
+  let mut empty_final = create_bip322_psbt(&segwit, "wallet message", None).unwrap();
+  empty_final.inputs[0].final_script_witness = Some(Witness::new());
+  assert!(finalize_bip322_psbt(empty_final).is_err());
+
+  // Final witness alongside leftover tap_script_sigs is rejected.
+  let taproot = addr(TAPROOT_ADDRESS);
+  let mut tap_conflict = create_bip322_psbt(&taproot, "wallet message", None).unwrap();
+  let tr_witness = Witness::try_from(
+    sign_simple(&taproot, "wallet message", &[pk(WIF_PRIVATE_KEY)], None).unwrap(),
+  )
+  .unwrap();
+  tap_conflict.inputs[0].final_script_witness = Some(tr_witness);
+  let xonly = XOnlyPublicKey::from_slice(&[2u8; 32]).unwrap();
+  let leaf_hash = bitcoin::taproot::TapLeafHash::from_byte_array([3u8; 32]);
+  let dummy_sig = bitcoin::taproot::Signature::from_slice(&[1u8; 64]).unwrap();
+  tap_conflict.inputs[0]
+    .tap_script_sigs
+    .insert((xonly, leaf_hash), dummy_sig);
+  assert!(matches!(
+    finalize_bip322_psbt(tap_conflict),
+    Err(Error::ToSignInvalid)
+  ));
+}
+
+#[test]
+fn verify_handles_unprefixed_oversized_pof_over_limit_tx_and_bip137_flags() {
+  let segwit = addr(SEGWIT_ADDRESS);
+  let program = bitcoin::WitnessProgram::new(bitcoin::WitnessVersion::V2, &[0u8; 32]).unwrap();
+  let v2_addr = Address::from_witness_program(program, bitcoin::Network::Bitcoin);
+
+  // Unprefixed oversized PSBT starts with Base64 PSBT magic -> (ProofOfFunds, Inconclusive).
+  let mut oversized_pof = general_purpose::STANDARD.encode(b"psbt\xff\x00");
+  oversized_pof.push_str(&"A".repeat(MAX_POF_ENCODED_SIZE));
+  let (variant, verdict) = verify(&segwit, "m", &oversized_pof);
+  assert_eq!(variant, Variant::ProofOfFunds);
+  assert!(verdict.is_inconclusive(), "got {verdict:?}");
+  assert!(matches!(
+    Proof::from_base64(&oversized_pof),
+    Err(Error::ResourceLimit)
+  ));
+
+  // Unprefixed transaction with > MAX_WITNESS_ITEMS witness items is classified
+  // without materializing the witness: Invalid on v0, Inconclusive on v2.
+  let mut over_limit_tx =
+    Transaction::try_from(sign_full(&segwit, "m", &[pk(WIF_PRIVATE_KEY)], None).unwrap()).unwrap();
+  over_limit_tx.input[0].witness = Witness::from_slice(&vec![Vec::new(); MAX_WITNESS_ITEMS + 1]);
+  let over_limit_tx_b64 =
+    general_purpose::STANDARD.encode(bitcoin::consensus::serialize(&over_limit_tx));
+  let (v0_variant, v0_verdict) = verify(&segwit, "m", &over_limit_tx_b64);
+  assert_eq!(v0_variant, Variant::Full);
+  assert!(v0_verdict.is_invalid(), "got {v0_verdict:?}");
+
+  let (v2_variant, v2_verdict) = verify(&v2_addr, "m", &over_limit_tx_b64);
+  assert_eq!(v2_variant, Variant::Full);
+  assert!(v2_verdict.is_inconclusive(), "got {v2_verdict:?}");
+  assert!(matches!(
+    Proof::from_base64(&over_limit_tx_b64),
+    Err(Error::ResourceLimit)
+  ));
+
+  // Strict verify() classifies 65-byte BIP-137 SegWit flags (35..=42) as
+  // Variant::Legacy and rejects them with InvalidRecoveryFlag.
+  let mut flag35 = [0u8; 65];
+  flag35[0] = 35;
+  let flag35_b64 = general_purpose::STANDARD.encode(flag35);
+  let (variant, verdict) = verify(&addr(NESTED_SEGWIT_ADDRESS), "hello", &flag35_b64);
+  assert_eq!(variant, Variant::Legacy);
+  assert!(matches!(
+    verdict,
+    Verification::Invalid(Error::InvalidRecoveryFlag { flag: 35 })
+  ));
+  assert!(matches!(
+    Proof::from_base64(&flag35_b64),
+    Err(Error::InvalidRecoveryFlag { flag: 35 })
+  ));
+
+  // verify_legacy rejects explicit BIP-322 prefixes with SignatureVariantMismatch.
+  for prefix in [
+    SIMPLE_SIGNATURE_PREFIX,
+    FULL_SIGNATURE_PREFIX,
+    POF_SIGNATURE_PREFIX,
+  ] {
+    let prefixed = format!("{prefix}AAAA");
+    assert!(matches!(
+      verify_legacy(&addr(LEGACY_ADDRESS), "hello", &prefixed),
+      Verification::Invalid(Error::SignatureVariantMismatch { .. })
+    ));
+  }
+}
+
+#[test]
+fn proof_and_decode_errors_bound_oversized_inputs_and_distinguish_limits() {
+  // Multi-kilobyte malformed Base64 is truncated inside Error Display/Debug.
+  let huge_bad = format!("{}!!!", "A".repeat(100_000));
+  let err = verify(&addr(SEGWIT_ADDRESS), "m", &huge_bad)
+    .1
+    .into_error()
+    .unwrap();
+  assert!(
+    err.to_string().len() < 512,
+    "got len {}",
+    err.to_string().len()
+  );
+  assert!(format!("{err:?}").len() < 512);
+
+  // Oversized Simple/Full payloads exceed the consensus weight limit -> ToSignInvalid.
+  let over_weight = "A".repeat(MAX_ENCODED_SIZE + 4);
+  assert!(matches!(
+    Proof::from_base64(&over_weight),
+    Err(Error::ToSignInvalid)
+  ));
+  assert!(matches!(
+    Proof::from_base64_for_variant(&over_weight, Variant::Simple),
+    Err(Error::ToSignInvalid)
+  ));
+  assert!(matches!(
+    Proof::from_base64_for_variant(&over_weight, Variant::Full),
+    Err(Error::ToSignInvalid)
+  ));
+
+  // create_to_sign_tx validates to_spend and applies non-default LockParams.
+  let invalid_to_spend = Transaction {
+    version: Version(2),
+    lock_time: LockTime::ZERO,
+    input: Vec::new(),
+    output: Vec::new(),
+  };
+  assert!(matches!(
+    create_to_sign_tx(
+      &invalid_to_spend,
+      ScriptBuf::new(),
+      Witness::new(),
+      LockParams::default(),
+    ),
+    Err(Error::ToSpendInvalid)
+  ));
+  let locks = LockParams {
+    lock_time: LockTime::from_height(840_000).unwrap(),
+    sequence: Sequence(10),
+  };
+  let valid_to_spend = create_to_spend(&addr(SEGWIT_ADDRESS), "m");
+  let tx = create_to_sign_tx(&valid_to_spend, ScriptBuf::new(), Witness::new(), locks).unwrap();
+  assert_eq!(tx.version, Version(2));
+  assert_eq!(tx.lock_time, locks.lock_time);
+  assert_eq!(tx.input[0].sequence, locks.sequence);
 }
 
 #[test]

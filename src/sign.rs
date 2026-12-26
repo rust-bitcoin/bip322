@@ -121,7 +121,13 @@ pub fn sign_simple(
     unreachable!("sign_full always returns Proof::Full");
   };
 
-  Ok(Proof::Simple(tx.input[0].witness.clone()))
+  Ok(Proof::Simple(
+    tx.input
+      .into_iter()
+      .next()
+      .expect("to_sign has a challenge input")
+      .witness,
+  ))
 }
 
 /// Signs a BIP-322 full proof with default timelocks (`nLockTime = 0`,
@@ -250,6 +256,6 @@ pub fn sign_pof_with_options(
     )?;
   }
 
-  validate_weight(&to_sign.clone().extract_tx_unchecked_fee_rate())?;
+  validate_weight(&extract_tx_from_ref(&to_sign))?;
   Ok(Proof::ProofOfFunds(to_sign))
 }
