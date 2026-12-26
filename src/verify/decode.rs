@@ -6,7 +6,7 @@ pub(super) fn decode_simple(address: &Address, signature: &str) -> Result<Option
   require_simple_format(address)?;
   let Some((_, bytes)) = decode_bounded_payload(
     signature,
-    SIMPLE_SIGNATURE_PREFIX,
+    ExpectedPrefix::Simple,
     MAX_ENCODED_SIZE,
     |signature| error::SignatureDecode { signature },
   )?
@@ -20,7 +20,7 @@ pub(super) fn decode_simple(address: &Address, signature: &str) -> Result<Option
 pub(super) fn decode_full(address: &Address, to_sign: &str) -> Result<Option<Transaction>> {
   let Some((to_sign, bytes)) = decode_bounded_payload(
     to_sign,
-    FULL_SIGNATURE_PREFIX,
+    ExpectedPrefix::Full,
     MAX_ENCODED_SIZE,
     |transaction| error::TransactionBase64Decode { transaction },
   )?
@@ -37,7 +37,7 @@ pub(super) fn decode_full(address: &Address, to_sign: &str) -> Result<Option<Tra
 pub(super) fn decode_pof(to_sign: &str) -> Result<Option<Psbt>> {
   let Some((_, bytes)) = decode_bounded_payload(
     to_sign,
-    POF_SIGNATURE_PREFIX,
+    ExpectedPrefix::ProofOfFunds,
     MAX_POF_ENCODED_SIZE,
     |transaction| error::TransactionBase64Decode { transaction },
   )?

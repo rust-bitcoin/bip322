@@ -30,8 +30,11 @@ pub fn sign_bip322_psbt_input(
   // Taproot sighashes commit to every prevout, so resolve them all.
   let resolver = PrevoutResolver::new(psbt)?;
   let mut prevouts = Vec::with_capacity(psbt.inputs.len());
+  let mut total = Amount::ZERO;
   for index in 0..psbt.inputs.len() {
-    prevouts.push(checked_psbt_input_prevout(psbt, &resolver, index)?);
+    let prevout = checked_psbt_input_prevout(psbt, &resolver, index)?;
+    total = checked_add_money(total, prevout.value).ok_or(Error::ToSignInvalid)?;
+    prevouts.push(prevout);
   }
 
   // Input 0 is bound to the challenge; a proof input to its own prevout.

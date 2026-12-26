@@ -238,15 +238,11 @@ pub(crate) fn create_proof_psbt(
         reason: "prevout value exceeds MAX_MONEY".into(),
       });
     }
-    total = match total.checked_add(input.prevout.value) {
-      Some(sum) if sum <= Amount::MAX_MONEY => sum,
-      _ => {
-        return Err(Error::InvalidProofInput {
-          index,
-          reason: "total proven value exceeds MAX_MONEY".into(),
-        });
-      }
-    };
+    total =
+      checked_add_money(total, input.prevout.value).ok_or_else(|| Error::InvalidProofInput {
+        index,
+        reason: "total proven value exceeds MAX_MONEY".into(),
+      })?;
     set_proof_input_utxo(&mut psbt.inputs[index + 1], input, index)?;
   }
 
@@ -355,20 +351,51 @@ pub(crate) fn has_base64_psbt_magic(encoded: &str) -> bool {
   )
 }
 
+/// Expected BIP-322 prefix domain when decoding an encoded signature string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExpectedPrefix {
+  Simple,
+  Full,
+  ProofOfFunds,
+  Legacy,
+  Unprefixed,
+}
+
+impl ExpectedPrefix {
+  const fn prefix(self) -> Option<&'static str> {
+    match self {
+      Self::Simple => Some(SIMPLE_SIGNATURE_PREFIX),
+      Self::Full => Some(FULL_SIGNATURE_PREFIX),
+      Self::ProofOfFunds => Some(POF_SIGNATURE_PREFIX),
+      Self::Legacy | Self::Unprefixed => None,
+    }
+  }
+
+  const fn name(self) -> &'static str {
+    match self {
+      Self::Simple => Variant::Simple.as_str(),
+      Self::Full => Variant::Full.as_str(),
+      Self::ProofOfFunds => Variant::ProofOfFunds.as_str(),
+      Self::Legacy => Variant::Legacy.as_str(),
+      Self::Unprefixed => "unprefixed",
+    }
+  }
+}
+
 /// Strips the variant prefix from an encoded proof, checks `max_encoded_size`
 /// (returning `Ok(None)` when exceeded), and decodes the Base64 payload,
 /// returning both the stripped payload text and its decoded bytes. `context`
 /// builds the decode error from the truncated payload text.
-pub(crate) fn decode_bounded_payload<'a, C>(
-  encoded: &'a str,
-  prefix: &str,
+pub(crate) fn decode_bounded_payload<C>(
+  encoded: &str,
+  expected: ExpectedPrefix,
   max_encoded_size: usize,
   context: impl FnOnce(String) -> C,
-) -> Result<Option<(&'a str, Vec<u8>)>>
+) -> Result<Option<(&str, Vec<u8>)>>
 where
   C: snafu::IntoError<Error, Source = base64::DecodeError>,
 {
-  let payload = strip_variant_prefix(encoded, prefix)?;
+  let payload = strip_variant_prefix(encoded, expected)?;
   if payload.len() > max_encoded_size {
     return Ok(None);
   }
@@ -378,27 +405,18 @@ where
   Ok(Some((payload, bytes)))
 }
 
-fn variant_name_for_prefix(prefix: &str) -> &str {
-  match prefix {
-    SIMPLE_SIGNATURE_PREFIX => Variant::Simple.as_str(),
-    FULL_SIGNATURE_PREFIX => Variant::Full.as_str(),
-    POF_SIGNATURE_PREFIX => Variant::ProofOfFunds.as_str(),
-    other => other,
-  }
-}
-
 /// Strips the variant prefix, rejecting a signature encoded for a different variant.
 /// An unprefixed signature is returned unchanged.
-pub(crate) fn strip_variant_prefix<'a>(signature: &'a str, expected: &str) -> Result<&'a str> {
+pub(crate) fn strip_variant_prefix(signature: &str, expected: ExpectedPrefix) -> Result<&str> {
   for (prefix, variant) in [
     (SIMPLE_SIGNATURE_PREFIX, Variant::Simple),
     (FULL_SIGNATURE_PREFIX, Variant::Full),
     (POF_SIGNATURE_PREFIX, Variant::ProofOfFunds),
   ] {
     if let Some(rest) = signature.strip_prefix(prefix) {
-      if prefix != expected {
+      if Some(prefix) != expected.prefix() {
         return Err(Error::SignatureVariantMismatch {
-          expected: variant_name_for_prefix(expected).into(),
+          expected: expected.name().into(),
           found: variant.as_str().into(),
         });
       }

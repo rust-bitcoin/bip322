@@ -491,13 +491,10 @@ pub fn verify_psbt(address: &Address, message: impl AsRef<[u8]>, psbt: &Psbt) ->
   for index in 1..unsigned_tx.input.len() {
     match resolver.resolve(index) {
       Ok(prevout) => {
-        if prevout.value > Amount::MAX_MONEY {
+        let Some(sum) = checked_add_money(total, prevout.value) else {
           return Verification::Invalid(Error::ToSignInvalid);
-        }
-        total = match total.checked_add(prevout.value) {
-          Some(sum) if sum <= Amount::MAX_MONEY => sum,
-          _ => return Verification::Invalid(Error::ToSignInvalid),
         };
+        total = sum;
         all_prevouts.push(prevout);
       }
       Err(error) => return Verification::Invalid(error),

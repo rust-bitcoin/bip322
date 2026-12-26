@@ -138,9 +138,13 @@ impl Proof {
 
   /// Resolves the proven UTXOs claimed by a [`Proof::ProofOfFunds`] (inputs
   /// `1..`), handling `witness_utxo`, `non_witness_utxo`, and same-transaction
-  /// `non_witness_utxo` inheritance identically to [`verify_psbt`].
+  /// `non_witness_utxo` inheritance.
   ///
   /// Returns an empty `Vec` for non-[`Proof::ProofOfFunds`] variants.
+  ///
+  /// This is a lightweight prevout extractor: it checks PSBT structure,
+  /// prevout consistency, and `MAX_MONEY` bounds, but does not verify
+  /// signatures or BIP-174 legacy `non_witness_utxo` requirements.
   ///
   /// **Important:** These UTXOs are self-reported by the prover. Always verify
   /// the proof with [`Proof::verify`] **and** confirm every returned outpoint's
@@ -161,13 +165,7 @@ impl Proof {
     let mut total = Amount::ZERO;
     for (index, txin) in psbt.unsigned_tx.input.iter().enumerate().skip(1) {
       let prevout = resolver.resolve(index)?;
-      if prevout.value > Amount::MAX_MONEY {
-        return Err(Error::ToSignInvalid);
-      }
-      total = match total.checked_add(prevout.value) {
-        Some(sum) if sum <= Amount::MAX_MONEY => sum,
-        _ => return Err(Error::ToSignInvalid),
-      };
+      total = checked_add_money(total, prevout.value).ok_or(Error::ToSignInvalid)?;
       claimed.push(ClaimedUtxo {
         outpoint: txin.previous_output,
         prevout,
@@ -257,7 +255,7 @@ impl Proof {
       Variant::Simple => {
         let (_, bytes) = decode_bounded_payload(
           encoded,
-          SIMPLE_SIGNATURE_PREFIX,
+          ExpectedPrefix::Simple,
           MAX_ENCODED_SIZE,
           |signature| error::SignatureDecode { signature },
         )?
@@ -267,7 +265,7 @@ impl Proof {
       Variant::Full => {
         let (_, bytes) = decode_bounded_payload(
           encoded,
-          FULL_SIGNATURE_PREFIX,
+          ExpectedPrefix::Full,
           MAX_ENCODED_SIZE,
           |transaction| error::TransactionBase64Decode { transaction },
         )?
@@ -277,7 +275,7 @@ impl Proof {
       Variant::ProofOfFunds => {
         let (_, bytes) = decode_bounded_payload(
           encoded,
-          POF_SIGNATURE_PREFIX,
+          ExpectedPrefix::ProofOfFunds,
           MAX_POF_ENCODED_SIZE,
           |transaction| error::TransactionBase64Decode { transaction },
         )?

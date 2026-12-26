@@ -151,6 +151,26 @@ fn check_all(
       assert_eq!(proof.variant(), variant, "Proof vs verify variant mismatch");
       let typed = proof.verify(addr, message);
       assert_verdict_parity(&typed, &verdict, "Proof::from_base64 vs verify parity");
+      let claimed = proof.claimed_utxos();
+      if proof.variant() != bip322::Variant::ProofOfFunds {
+        assert!(
+          claimed.as_ref().is_ok_and(Vec::is_empty),
+          "non-PoF claimed_utxos must be Ok(empty): {claimed:?}"
+        );
+      } else if typed.is_valid() {
+        let utxos = claimed.expect("valid PoF must resolve claimed_utxos");
+        assert!(!utxos.is_empty(), "valid PoF must claim at least one UTXO");
+        let total = utxos
+          .iter()
+          .try_fold(bitcoin::Amount::ZERO, |acc, utxo| {
+            acc.checked_add(utxo.prevout.value)
+          })
+          .expect("valid PoF total must not overflow");
+        assert!(
+          total <= bitcoin::Amount::MAX_MONEY,
+          "valid PoF total must not exceed MAX_MONEY"
+        );
+      }
       let canonical = proof.to_string();
       assert_eq!(
         canonical.parse::<bip322::Proof>().ok(),

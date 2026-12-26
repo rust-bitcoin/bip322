@@ -238,17 +238,12 @@ pub(crate) fn create_message_signature_taproot(
     return Err(Error::ToSignInvalid);
   }
 
-  let mut to_sign = to_sign.clone();
-
   let secp = Secp256k1::new();
   let internal = TemporaryKeypair::new(Keypair::from_secret_key(&secp, &private_key.inner));
 
-  let (x_only_public_key, _parity) = XOnlyPublicKey::from_keypair(internal.as_keypair());
-  to_sign.inputs[input_index].tap_internal_key = Some(x_only_public_key);
-
   let sighash_type = TapSighashType::Default;
 
-  let mut sighash_cache = SighashCache::new(to_sign.unsigned_tx.clone());
+  let mut sighash_cache = SighashCache::new(&to_sign.unsigned_tx);
 
   let sighash = sighash_cache
     .taproot_key_spend_signature_hash(input_index, &sighash::Prevouts::All(prevouts), sighash_type)
@@ -283,10 +278,7 @@ pub(crate) fn create_message_signature_taproot(
     )
   };
 
-  let witness = sighash_cache
-    .witness_mut(input_index)
-    .ok_or(Error::ToSignInvalid)?;
-
+  let mut witness = Witness::new();
   witness.push(
     bitcoin::taproot::Signature {
       signature,
@@ -295,7 +287,7 @@ pub(crate) fn create_message_signature_taproot(
     .to_vec(),
   );
 
-  Ok(witness.to_owned())
+  Ok(witness)
 }
 
 /// Sign for native P2WSH multisig inputs.

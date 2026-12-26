@@ -115,11 +115,12 @@ common non-standard wallet outputs:
 ## Proof of Funds
 
 Offline proof-of-funds verification checks cryptographic validity against the
-UTXO data embedded in the PSBT. Callers must independently confirm on-chain
-that every proven outpoint (`unsigned_tx.input[1..]`) exists, is unspent, and
-matches the claimed `scriptPubKey` and `value`. UIs should label
-`Variant::ProofOfFunds` results as "signatures valid — UTXOs not checked
-on-chain" unless they have checked the UTXO set.
+UTXO data embedded in the PSBT. Use `Proof::claimed_utxos()` (returning
+`Vec<ClaimedUtxo>`) to extract the resolved `(outpoint, prevout)` pairs across
+both SegWit and legacy inputs, then independently confirm on-chain that every
+proven outpoint exists, is unspent, and matches the claimed `scriptPubKey` and
+`value`. UIs should label `Variant::ProofOfFunds` results as "signatures valid
+— UTXOs not checked on-chain" unless they have checked the UTXO set.
 
 ## Network
 
@@ -153,10 +154,12 @@ address-specific `Inconclusive` verdicts for over-limit witnesses.
 
 ## Signing Randomness
 
-By default, Taproot Schnorr signing is deterministic (`no_aux_rand`) so builds
-remain dependency-minimal and WASM-friendly. Enable the optional `rand` feature
-to supply fresh OS-seeded BIP-340 auxiliary randomness in `sign_*` and
-`sign_bip322_psbt_input` for side-channel defense in depth.
+Taproot key-path signing emits 64-byte `SIGHASH_DEFAULT` signatures by default
+(explicit `SIGHASH_ALL` PSBT inputs are still honored). By default, Schnorr
+signing is deterministic (`no_aux_rand`) so builds remain dependency-minimal
+and WASM-friendly. Enable the optional `rand` feature to supply fresh OS-seeded
+BIP-340 auxiliary randomness in `sign_*` and `sign_bip322_psbt_input` for
+side-channel defense in depth.
 
 ## MSRV
 

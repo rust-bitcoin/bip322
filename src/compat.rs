@@ -146,7 +146,7 @@ pub fn verify_bip137(
   message: impl AsRef<[u8]>,
   signature: &str,
 ) -> Verification {
-  let payload = match strip_variant_prefix(signature, "legacy") {
+  let payload = match strip_variant_prefix(signature, ExpectedPrefix::Legacy) {
     Ok(payload) => payload,
     Err(error) => return Verification::Invalid(error),
   };
@@ -318,7 +318,7 @@ fn verify_bip137_checked(address: &Address, message: &[u8], signature: &[u8]) ->
 fn decode_p2sh_simple_witness(signature: &str) -> Result<Witness> {
   // Reject explicit BIP-322 prefixes (`smp`/`ful`/`pof`): prefixed signatures
   // are governed by strict BIP-322 v2.2.0 (Xverse emits unprefixed Base64).
-  let payload = strip_variant_prefix(signature, "unprefixed")?;
+  let payload = strip_variant_prefix(signature, ExpectedPrefix::Unprefixed)?;
   if payload.len() > MAX_P2SH_SIMPLE_ENCODED_SIZE {
     return Err(Error::EncodedSignatureTooLong {
       length: payload.len(),

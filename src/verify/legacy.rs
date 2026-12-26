@@ -59,7 +59,7 @@ fn verify_legacy_checked(
 /// Decodes and validates the structure of a Base64-encoded BIP-137 P2PKH
 /// signature (65 bytes, recovery flag `27..=34`), rejecting BIP-322 prefixes.
 pub(crate) fn decode_legacy_signature(signature: &str) -> Result<MessageSignature> {
-  let payload = strip_variant_prefix(signature, "legacy")?;
+  let payload = strip_variant_prefix(signature, ExpectedPrefix::Legacy)?;
 
   // A BIP-137 signature is always 65 bytes, so anything longer than its
   // Base64 encoding is malformed. Reject it before allocating the decoded

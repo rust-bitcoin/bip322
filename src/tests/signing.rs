@@ -92,18 +92,59 @@ fn roundtrip_taproot_simple() {
 
 #[test]
 fn roundtrip_taproot_full() {
+  let proof = crate::sign::sign_full(
+    &addr(TAPROOT_ADDRESS),
+    "Hello World",
+    &[pk(WIF_PRIVATE_KEY)],
+    None,
+  )
+  .unwrap();
+  assert_eq!(
+    proof.as_transaction().unwrap().input[0]
+      .witness
+      .nth(0)
+      .unwrap()
+      .len(),
+    64
+  );
   assert_valid(crate::verify::verify_full(
     &addr(TAPROOT_ADDRESS),
     "Hello World",
-    &crate::sign::sign_full(
-      &addr(TAPROOT_ADDRESS),
-      "Hello World",
-      &[pk(WIF_PRIVATE_KEY)],
-      None,
-    )
-    .unwrap()
-    .to_string(),
+    &proof.to_string(),
   ));
+
+  let pof = sign_pof(
+    &addr(POF_P2TR_ADDRESS),
+    POF_P2TR_MESSAGE,
+    &[pk(POF_P2TR_CHALLENGE_KEY)],
+    None,
+    &[pof_p2tr_proof_input()],
+  )
+  .unwrap();
+  let psbt = pof.as_psbt().unwrap();
+  assert_eq!(
+    psbt.inputs[0]
+      .final_script_witness
+      .as_ref()
+      .unwrap()
+      .nth(0)
+      .unwrap()
+      .len(),
+    64
+  );
+  assert_eq!(
+    psbt.inputs[1]
+      .final_script_witness
+      .as_ref()
+      .unwrap()
+      .nth(0)
+      .unwrap()
+      .len(),
+    64
+  );
+  assert!(pof
+    .verify(&addr(POF_P2TR_ADDRESS), POF_P2TR_MESSAGE)
+    .is_valid());
 }
 
 #[test]

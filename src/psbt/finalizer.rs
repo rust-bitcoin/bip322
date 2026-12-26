@@ -24,11 +24,13 @@ pub fn finalize_bip322_psbt(mut psbt: Psbt) -> Result<Proof> {
   check_input_count(psbt.unsigned_tx.input.len())?;
   let resolver = PrevoutResolver::new(&psbt)?;
   let mut challenges = Vec::with_capacity(psbt.inputs.len());
+  let mut total = Amount::ZERO;
   for index in 0..psbt.inputs.len() {
     let prevout = checked_psbt_input_prevout(&psbt, &resolver, index)?;
     if index == 0 && prevout.script_pubkey != detected.message_challenge {
       return Err(Error::ToSignInvalid);
     }
+    total = checked_add_money(total, prevout.value).ok_or(Error::ToSignInvalid)?;
     challenges.push(prevout.script_pubkey);
   }
 

@@ -1131,7 +1131,15 @@ fn pof_rejects_prevout_values_and_totals_exceeding_max_money() {
     Verification::Invalid(Error::ToSignInvalid)
   ));
   assert!(matches!(
-    Proof::ProofOfFunds(single_over).claimed_utxos(),
+    Proof::ProofOfFunds(single_over.clone()).claimed_utxos(),
+    Err(Error::ToSignInvalid)
+  ));
+  assert!(matches!(
+    finalize_bip322_psbt(single_over.clone()),
+    Err(Error::ToSignInvalid)
+  ));
+  assert!(matches!(
+    sign_bip322_psbt_input(&mut single_over, &key, 0),
     Err(Error::ToSignInvalid)
   ));
 
@@ -1143,7 +1151,15 @@ fn pof_rejects_prevout_values_and_totals_exceeding_max_money() {
     Verification::Invalid(Error::ToSignInvalid)
   ));
   assert!(matches!(
-    Proof::ProofOfFunds(sum_over).claimed_utxos(),
+    Proof::ProofOfFunds(sum_over.clone()).claimed_utxos(),
+    Err(Error::ToSignInvalid)
+  ));
+  assert!(matches!(
+    finalize_bip322_psbt(sum_over.clone()),
+    Err(Error::ToSignInvalid)
+  ));
+  assert!(matches!(
+    sign_bip322_psbt_input(&mut sum_over, &key, 0),
     Err(Error::ToSignInvalid)
   ));
 }
