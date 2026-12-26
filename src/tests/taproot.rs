@@ -36,7 +36,7 @@ fn empty_tapscript_uses_bip342_stack_semantics() {
     tapscript.as_bytes().to_vec(),
     control_block.clone(),
   ]);
-  assert_valid(verify_full(&address, "foo", valid));
+  assert_valid(verify_transaction(&address, "foo", &valid));
 
   for false_element in [vec![0], vec![0x80]] {
     let mut false_stack = create_to_sign(&to_spend, None, LockParams::default())
@@ -48,7 +48,7 @@ fn empty_tapscript_uses_bip342_stack_semantics() {
       control_block.clone(),
     ]);
     assert!(matches!(
-      verify_full(&address, "foo", false_stack),
+      verify_transaction(&address, "foo", &false_stack),
       Verification::Invalid(Error::ScriptNotSatisfied)
     ));
   }
@@ -63,7 +63,7 @@ fn empty_tapscript_uses_bip342_stack_semantics() {
     vec![0x50],
   ]);
   assert!(matches!(
-    verify_full(&address, "foo", annexed),
+    verify_transaction(&address, "foo", &annexed),
     Verification::Inconclusive
   ));
 }
@@ -71,38 +71,25 @@ fn empty_tapscript_uses_bip342_stack_semantics() {
 #[test]
 fn p2tr_explicit_default_sighash_is_invalid() {
   let address = Address::from_str(TAPROOT_ADDRESS).unwrap().assume_checked();
-  let mut witness = crate::sign::sign_simple(
-    &address,
-    "foo",
-    &[PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap()],
-    None,
+  let mut witness = Witness::try_from(
+    crate::sign::sign_simple(
+      &address,
+      "foo",
+      &[PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap()],
+      None,
+    )
+    .unwrap(),
   )
   .unwrap()
   .to_vec();
 
-  // The producer uses ALL. Re-sign as DEFAULT so only the forbidden explicit
-  // 0x00 representation distinguishes this from a valid 64-byte signature.
-  let to_spend = create_to_spend(&address, "foo");
-  let psbt = create_to_sign(&to_spend, None, LockParams::default()).unwrap();
-  let sighash = SighashCache::new(psbt.unsigned_tx)
-    .taproot_key_spend_signature_hash(
-      0,
-      &sighash::Prevouts::All(&to_spend.output),
-      TapSighashType::Default,
-    )
-    .unwrap();
-  let secp = Secp256k1::new();
-  let keypair =
-    Keypair::from_secret_key(&secp, &PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap().inner)
-      .tap_tweak(&secp, None)
-      .to_keypair();
-  let signature =
-    secp.sign_schnorr_no_aux_rand(&Message::from_digest(sighash.to_byte_array()), &keypair);
-  witness[0] = signature.as_ref().to_vec();
+  // The producer emits a valid 64-byte SIGHASH_DEFAULT signature; appending
+  // an explicit 0x00 byte produces the forbidden 65-byte representation.
+  assert_eq!(witness[0].len(), 64);
   witness[0].push(0);
 
   assert!(matches!(
-    crate::verify::verify_simple(&address, "foo", Witness::from_slice(&witness)),
+    crate::verify::verify_witness(&address, "foo", &Witness::from_slice(&witness)),
     Verification::Invalid(Error::SigHashTypeUnsupported { .. })
   ));
 }
@@ -119,7 +106,7 @@ fn p2tr_script_path_explicit_default_sighash_is_invalid() {
     Witness::from_slice(&[encoded, tapscript.as_bytes().to_vec(), control_block]);
 
   assert!(matches!(
-    verify_full(&address, "foo", tx),
+    verify_transaction(&address, "foo", &tx),
     Verification::Invalid(Error::SigHashTypeUnsupported { .. })
   ));
 }
@@ -138,7 +125,7 @@ fn p2tr_undecodable_control_block_is_invalid() {
   ]);
 
   assert!(matches!(
-    verify_full(&address, "foo", tx),
+    verify_transaction(&address, "foo", &tx),
     Verification::Invalid(Error::InvalidWitness)
   ));
 }
@@ -154,14 +141,14 @@ fn p2tr_control_block_parity_is_committed() {
     tapscript.to_bytes(),
     control_block.clone(),
   ]);
-  assert_valid(verify_full(&address, "foo", tx.clone()));
+  assert_valid(verify_transaction(&address, "foo", &tx));
 
   control_block[0] ^= 1;
   tx.input[0].witness =
     Witness::from_slice(&[signature.to_vec(), tapscript.to_bytes(), control_block]);
 
   assert!(matches!(
-    verify_full(&address, "foo", tx),
+    verify_transaction(&address, "foo", &tx),
     Verification::Invalid(Error::ScriptNotSatisfied)
   ));
 }
@@ -178,7 +165,7 @@ fn p2tr_control_block_does_not_commit_to_attacker_tapscript() {
     victim_script.to_bytes(),
     control_block.clone(),
   ]);
-  assert_valid(verify_full(&address, "foo", tx.clone()));
+  assert_valid(verify_transaction(&address, "foo", &tx));
 
   // The attacker validly signs their own leaf over the victim's to_sign, but
   // the victim's control block commits to a different leaf.
@@ -206,7 +193,7 @@ fn p2tr_control_block_does_not_commit_to_attacker_tapscript() {
   ]);
 
   assert!(matches!(
-    verify_full(&address, "foo", tx),
+    verify_transaction(&address, "foo", &tx),
     Verification::Invalid(Error::ScriptNotSatisfied)
   ));
 }
@@ -239,7 +226,7 @@ fn p2tr_annex_and_op_success_are_inconclusive() {
   tx.input[0].witness = Witness::from_slice(&[signature.as_ref().to_vec(), annex.clone()]);
 
   assert!(matches!(
-    verify_full(&address, "foo", tx),
+    verify_transaction(&address, "foo", &tx),
     Verification::Inconclusive
   ));
 
@@ -278,7 +265,7 @@ fn p2tr_annex_and_op_success_are_inconclusive() {
     annex.clone(),
   ]);
   assert!(matches!(
-    verify_full(&address, "foo", tx.clone()),
+    verify_transaction(&address, "foo", &tx),
     Verification::Inconclusive
   ));
 
@@ -286,7 +273,7 @@ fn p2tr_annex_and_op_success_are_inconclusive() {
   tx.input[0].witness =
     Witness::from_slice(&[encoded, tapscript.as_bytes().to_vec(), control_block, annex]);
   assert!(matches!(
-    verify_full(&address, "foo", tx),
+    verify_transaction(&address, "foo", &tx),
     Verification::Invalid(Error::SigHashTypeUnsupported { .. })
   ));
 
@@ -295,7 +282,7 @@ fn p2tr_annex_and_op_success_are_inconclusive() {
     p2tr_script_path_spend(&success_script, &private_key, TapSighashType::Default);
   tx.input[0].witness = Witness::from_slice(&[success_script.as_bytes().to_vec(), control_block]);
   assert!(matches!(
-    verify_full(&success_address, "foo", tx),
+    verify_transaction(&success_address, "foo", &tx),
     Verification::Inconclusive
   ));
 }
@@ -338,7 +325,7 @@ fn annex_non_template_tapscript_checks_required_sighash() {
     control_block.clone(),
     annex.clone(),
   ]);
-  let result = verify_full(&address, "foo", tx.clone());
+  let result = verify_transaction(&address, "foo", &tx);
   assert!(
     matches!(
       result,
@@ -367,7 +354,7 @@ fn annex_non_template_tapscript_checks_required_sighash() {
     annex.clone(),
   ]);
   assert!(matches!(
-    verify_full(&address, "foo", tx.clone()),
+    verify_transaction(&address, "foo", &tx),
     Verification::Inconclusive
   ));
 
@@ -384,7 +371,7 @@ fn annex_non_template_tapscript_checks_required_sighash() {
   tx.input[0].witness =
     Witness::from_slice(&[encoded, tapscript.as_bytes().to_vec(), control_block, annex]);
   assert!(matches!(
-    verify_full(&address, "foo", tx),
+    verify_transaction(&address, "foo", &tx),
     Verification::Inconclusive
   ));
 }
@@ -397,7 +384,7 @@ fn op_success_decode_order_is_preserved() {
     let (address, mut tx, _signature, control_block) =
       p2tr_script_path_spend(&tapscript, &private_key, TapSighashType::Default);
     tx.input[0].witness = Witness::from_slice(&[tapscript.as_bytes().to_vec(), control_block]);
-    verify_full(&address, "foo", tx)
+    verify_transaction(&address, "foo", &tx)
   };
 
   // A decoded OP_SUCCESSx takes precedence over a later truncated push.
@@ -439,7 +426,7 @@ fn op_success_decode_order_is_preserved() {
     control_block,
   ]);
   assert!(matches!(
-    verify_full(&address, "foo", tx),
+    verify_transaction(&address, "foo", &tx),
     Verification::Invalid(Error::ScriptNotSatisfied)
   ));
 }
@@ -483,7 +470,7 @@ fn p2tr_unknown_leaf_version_naked_zero_is_inconclusive() {
     .unsigned_tx;
   tx.input[0].witness = Witness::from_slice(&[tapscript.as_bytes().to_vec(), control_block]);
 
-  let result = verify_full(&address, "foo", tx);
+  let result = verify_transaction(&address, "foo", &tx);
   assert!(
     matches!(result, Verification::Inconclusive),
     "got {result:?}"
@@ -506,7 +493,7 @@ fn p2tr_unknown_public_key_type_is_inconclusive() {
   ]);
 
   assert!(matches!(
-    verify_full(&address, "foo", tx.clone()),
+    verify_transaction(&address, "foo", &tx),
     Verification::Inconclusive
   ));
 
@@ -516,13 +503,13 @@ fn p2tr_unknown_public_key_type_is_inconclusive() {
     control_block.clone(),
   ]);
   assert!(matches!(
-    verify_full(&address, "foo", tx.clone()),
+    verify_transaction(&address, "foo", &tx),
     Verification::Invalid(Error::ScriptNotSatisfied)
   ));
 
   tx.input[0].witness = Witness::from_slice(&[tapscript.as_bytes().to_vec(), control_block]);
   assert!(matches!(
-    verify_full(&address, "foo", tx),
+    verify_transaction(&address, "foo", &tx),
     Verification::Invalid(Error::InvalidWitness)
   ));
 }
@@ -540,7 +527,7 @@ fn p2tr_non_template_unknown_public_key_type_is_inconclusive() {
   tx.input[0].witness =
     Witness::from_slice(&[vec![1; 64], tapscript.as_bytes().to_vec(), control_block]);
 
-  let result = verify_full(&address, "foo", tx);
+  let result = verify_transaction(&address, "foo", &tx);
   assert!(
     matches!(result, Verification::Inconclusive),
     "got {result:?}"
@@ -560,12 +547,12 @@ fn p2tr_non_minimal_unknown_key_push_is_invalid() {
     Witness::from_slice(&[vec![1; 32], tapscript.as_bytes().to_vec(), control_block]);
 
   assert!(matches!(
-    verify_full(&address, "foo", tx.clone()),
+    verify_transaction(&address, "foo", &tx),
     Verification::Invalid(Error::InvalidWitness)
   ));
   tx.input[0].witness.push([0x50]);
   assert!(matches!(
-    verify_full(&address, "foo", tx),
+    verify_transaction(&address, "foo", &tx),
     Verification::Invalid(Error::InvalidWitness)
   ));
 }
@@ -582,7 +569,7 @@ fn p2tr_malformed_known_key_and_empty_script_are_invalid() {
   tx.input[0].witness =
     Witness::from_slice(&[vec![1], tapscript.as_bytes().to_vec(), control_block]);
   assert!(matches!(
-    verify_full(&address, "foo", tx),
+    verify_transaction(&address, "foo", &tx),
     Verification::Invalid(Error::InvalidPublicKey)
   ));
 
@@ -591,12 +578,12 @@ fn p2tr_malformed_known_key_and_empty_script_are_invalid() {
     p2tr_script_path_spend(&tapscript, &private_key, TapSighashType::Default);
   tx.input[0].witness = Witness::from_slice(&[tapscript.as_bytes().to_vec(), control_block]);
   assert!(matches!(
-    verify_full(&address, "foo", tx.clone()),
+    verify_transaction(&address, "foo", &tx),
     Verification::Invalid(Error::ScriptNotSatisfied)
   ));
   tx.input[0].witness.push([0x50]);
   assert!(matches!(
-    verify_full(&address, "foo", tx),
+    verify_transaction(&address, "foo", &tx),
     Verification::Invalid(Error::ScriptNotSatisfied)
   ));
 }
@@ -613,7 +600,7 @@ fn p2tr_single_key_script_path_is_valid() {
     Witness::from_slice(&[signature.to_vec(), tapscript.to_bytes(), control_block]);
 
   assert!(matches!(
-    verify_full(&address, "foo", tx),
+    verify_transaction(&address, "foo", &tx),
     Verification::Valid {
       time: LockTime::ZERO,
       age: Sequence(0)
@@ -635,7 +622,7 @@ fn p2tr_single_key_script_path_wrong_key_is_invalid() {
   tx.input[0].witness =
     Witness::from_slice(&[signature.to_vec(), tapscript.to_bytes(), control_block]);
 
-  let result = verify_full(&address, "foo", tx);
+  let result = verify_transaction(&address, "foo", &tx);
   assert!(
     matches!(
       result,
@@ -664,7 +651,7 @@ fn p2tr_inexpressible_tapscript_is_inconclusive() {
   tx.input[0].witness = Witness::from_slice(&[vec![7; 32], tapscript.to_bytes(), control_block]);
 
   assert!(matches!(
-    verify_full(&address, "foo", tx),
+    verify_transaction(&address, "foo", &tx),
     Verification::Inconclusive
   ));
 }
@@ -693,7 +680,7 @@ fn p2tr_non_template_tapscript_is_interpreted() {
       encoded.push(TapSighashType::Default as u8);
     }
     tx.input[0].witness = Witness::from_slice(&[encoded, tapscript.to_bytes(), control_block]);
-    verify_full(&address, "foo", tx)
+    verify_transaction(&address, "foo", &tx)
   };
 
   assert!(matches!(
@@ -734,26 +721,29 @@ fn p2tr_empty_witness_and_wrong_length_signatures_are_invalid() {
   let address = Address::from_str(TAPROOT_ADDRESS).unwrap().assume_checked();
 
   assert!(matches!(
-    verify_simple(&address, "foo", Witness::new()),
+    verify_witness(&address, "foo", &Witness::new()),
     Verification::Invalid(Error::WitnessEmpty)
   ));
 
-  let signature = crate::sign::sign_simple(
-    &address,
-    "foo",
-    &[PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap()],
-    None,
+  let signature = Witness::try_from(
+    crate::sign::sign_simple(
+      &address,
+      "foo",
+      &[PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap()],
+      None,
+    )
+    .unwrap(),
   )
   .unwrap()
   .nth(0)
   .unwrap()
   .to_vec();
-  assert_eq!(signature.len(), 65);
+  assert_eq!(signature.len(), 64);
 
   for length in [63, 66] {
     let mut resized = signature.clone();
     resized.resize(length, 1);
-    let result = verify_simple(&address, "foo", Witness::from_slice(&[resized]));
+    let result = verify_witness(&address, "foo", &Witness::from_slice(&[resized]));
     assert!(
       matches!(result, Verification::Invalid(Error::SignatureLength { length: found, .. }) if found == length),
       "{length}: got {result:?}"
@@ -772,7 +762,7 @@ fn p2tr_single_key_template_rejects_oversized_and_empty_keys() {
     let (address, mut tx, _signature, control_block) =
       p2tr_script_path_spend(&tapscript, &private_key, TapSighashType::Default);
     tx.input[0].witness = Witness::from_slice(&[vec![1; 64], tapscript.to_bytes(), control_block]);
-    verify_full(&address, "foo", tx)
+    verify_transaction(&address, "foo", &tx)
   };
 
   // A 520-byte unknown key is at the element limit and stays inconclusive.

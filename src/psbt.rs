@@ -9,22 +9,26 @@ mod signer;
 pub(crate) use self::{helpers::*, prevouts::*};
 
 pub use {
-  creator::create_bip322_psbt, finalizer::finalize_bip322_psbt, signer::sign_bip322_psbt_input,
+  creator::{create_bip322_psbt, create_bip322_psbt_with_options},
+  finalizer::finalize_bip322_psbt,
+  signer::sign_bip322_psbt_input,
 };
 
 /// Message and challenge extracted from a BIP-322 signing request.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Bip322Psbt {
-  /// The UTF-8 encoded message to be signed.
-  pub message: Vec<u8>,
+  /// The UTF-8 message to be signed (from PSBT field `0x09`).
+  pub message: String,
   /// The script pubkey being signed for.
   pub message_challenge: ScriptBuf,
 }
 
 /// Runs the detection checks on a PSBT.
+///
+/// Confirming `Some` only identifies the PSBT structure and extracts the
+/// message and challenge; always display both to the user before signing.
 pub fn detect_bip322_psbt(psbt: &Psbt) -> Option<Bip322Psbt> {
-  let message = psbt.unknown.get(&signed_message_key())?.clone();
-  std::str::from_utf8(&message).ok()?;
+  let message = String::from_utf8(psbt.unknown.get(&signed_message_key())?.clone()).ok()?;
 
   if psbt.inputs.len() != psbt.unsigned_tx.input.len()
     || psbt.outputs.len() != psbt.unsigned_tx.output.len()

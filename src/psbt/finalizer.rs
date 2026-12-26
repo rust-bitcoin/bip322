@@ -1,13 +1,21 @@
 use super::*;
 
 /// Assembles the collected partial signatures and finalizes every input per
-/// BIP174, returning the variant-prefixed encoded signature — `ful` for a
-/// single-input request, `pof` for a proof of funds.
+/// BIP-174, returning a [`Proof::Full`] for a single-input request or a
+/// [`Proof::ProofOfFunds`] (the finalized PSBT) when additional proof inputs
+/// are present. Convert to a string with `.to_string()` to get `ful...` or
+/// `pof...`.
 ///
-/// This is a BIP174-style assembler: it enforces the structural and sighash
-/// rules needed to build the proof, but does not cryptographically verify the
-/// signatures. Callers must verify the resulting proof before relying on it.
-pub fn finalize_bip322_psbt(mut psbt: Psbt) -> Result<String> {
+/// Inputs already carrying `final_script_sig` or `final_script_witness` (and
+/// no remaining partial signatures) are accepted as finalized by an external
+/// signer or wallet, so PSBTs signed and finalized by software such as Xverse,
+/// Sparrow, or Bitcoin Core can be passed directly.
+///
+/// This is a BIP-174 assembler: it enforces structural and sighash rules, but
+/// does not cryptographically verify the signatures. Callers must verify the
+/// resulting proof (and, for `ProofOfFunds`, check the proven UTXOs on-chain)
+/// before relying on it.
+pub fn finalize_bip322_psbt(mut psbt: Psbt) -> Result<Proof> {
   let Some(detected) = detect_bip322_psbt(&psbt) else {
     return Err(Error::OrdinaryPsbt);
   };
@@ -16,11 +24,13 @@ pub fn finalize_bip322_psbt(mut psbt: Psbt) -> Result<String> {
   check_input_count(psbt.unsigned_tx.input.len())?;
   let resolver = PrevoutResolver::new(&psbt)?;
   let mut challenges = Vec::with_capacity(psbt.inputs.len());
+  let mut total = Amount::ZERO;
   for index in 0..psbt.inputs.len() {
     let prevout = checked_psbt_input_prevout(&psbt, &resolver, index)?;
     if index == 0 && prevout.script_pubkey != detected.message_challenge {
       return Err(Error::ToSignInvalid);
     }
+    total = checked_add_money(total, prevout.value).ok_or(Error::ToSignInvalid)?;
     challenges.push(prevout.script_pubkey);
   }
 
@@ -29,25 +39,15 @@ pub fn finalize_bip322_psbt(mut psbt: Psbt) -> Result<String> {
   }
 
   if psbt.unsigned_tx.input.len() > 1 {
-    validate_weight(&psbt.clone().extract_tx_unchecked_fee_rate())?;
+    validate_weight(&extract_tx_from_ref(&psbt))?;
     // A proof of funds is encoded as the finalized PSBT itself.
-    let mut buffer = Vec::new();
-    psbt
-      .serialize_to_writer(&mut buffer)
-      .context(error::TransactionEncode)?;
-
-    return Ok(encode_payload(POF_SIGNATURE_PREFIX, &buffer));
+    return Ok(Proof::ProofOfFunds(psbt));
   }
 
   let to_sign = psbt.extract_tx_unchecked_fee_rate();
   validate_weight(&to_sign)?;
 
-  let mut buffer = Vec::new();
-  to_sign
-    .consensus_encode(&mut buffer)
-    .context(error::TransactionEncode)?;
-
-  Ok(encode_payload(FULL_SIGNATURE_PREFIX, &buffer))
+  Ok(Proof::Full(to_sign))
 }
 
 /// Removes all non-final BIP174 input fields after successful finalization.
@@ -105,6 +105,36 @@ fn finalize_p2sh_p2wpkh(input: &mut bitcoin::psbt::Input, challenge: &ScriptBuf)
 
 /// Finalizes one input against the script pubkey it spends.
 fn finalize_input(psbt: &mut Psbt, index: usize, challenge: &ScriptBuf) -> Result<()> {
+  // Accept inputs an external wallet or signer has already finalized.
+  let has_final_script_sig = psbt.inputs[index]
+    .final_script_sig
+    .as_ref()
+    .is_some_and(|s| !s.is_empty());
+  let has_final_witness = psbt.inputs[index]
+    .final_script_witness
+    .as_ref()
+    .is_some_and(|w| !w.is_empty());
+  if has_final_script_sig || has_final_witness {
+    let input = &mut psbt.inputs[index];
+    if !input.partial_sigs.is_empty()
+      || input.tap_key_sig.is_some()
+      || !input.tap_script_sigs.is_empty()
+      || (challenge.is_witness_program() && has_final_script_sig)
+      || (!challenge.is_witness_program() && !challenge.is_p2sh() && has_final_witness)
+      || (challenge.is_p2sh() && !has_final_script_sig)
+    {
+      return Err(Error::ToSignInvalid);
+    }
+    if !has_final_script_sig {
+      input.final_script_sig = None;
+    }
+    if !has_final_witness {
+      input.final_script_witness = None;
+    }
+    clear_non_final_fields(input);
+    return Ok(());
+  }
+
   // Taproot key path: the tap_key_sig becomes a one-element witness.
   if let Some(signature) = psbt.inputs[index].tap_key_sig {
     if !challenge.is_p2tr() {

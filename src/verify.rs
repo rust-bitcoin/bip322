@@ -1,9 +1,9 @@
 use super::*;
 
 mod bound;
-mod decode;
+pub(crate) mod decode;
 mod interpreter;
-mod legacy;
+pub(crate) mod legacy;
 pub(crate) mod preflight;
 mod spend;
 mod taproot;
@@ -33,6 +33,19 @@ pub enum Verification {
   Invalid(Error),
 }
 
+/// Error returned by [`Verification::into_result`] when a verification did
+/// not succeed. Unlike a plain `Result<(), Error>`, this never conflates
+/// [`Verification::Inconclusive`] with [`Verification::Invalid`].
+#[derive(Debug, Snafu)]
+pub enum VerifyError {
+  /// The validator could not establish full consensus validity.
+  #[snafu(display("Signature verification inconclusive"))]
+  Inconclusive,
+  /// The proof was malformed or failed a required check.
+  #[snafu(transparent)]
+  Invalid { source: Error },
+}
+
 /// Per-input outcome: `Valid`, or `Inconclusive` when this validator cannot
 /// fully verify the input's script. Failed checks travel in the `Err` channel
 /// of the internal helpers and become [`Verification::Invalid`] at the public
@@ -46,6 +59,15 @@ enum InputVerification {
 }
 
 impl Verification {
+  /// A `Valid` verdict at time `LockTime::ZERO` and age `Sequence(0)` (used
+  /// by formats without timelocks, such as legacy BIP-137 signatures).
+  pub fn valid() -> Self {
+    Verification::Valid {
+      time: LockTime::ZERO,
+      age: Sequence(0),
+    }
+  }
+
   /// Whether the proof verified.
   pub fn is_valid(&self) -> bool {
     matches!(self, Verification::Valid { .. })
@@ -61,110 +83,324 @@ impl Verification {
   pub fn is_invalid(&self) -> bool {
     matches!(self, Verification::Invalid(_))
   }
-}
 
-/// Verifies the BIP-322 simple from spec-compliant string encodings.
-///
-/// A malformed encoding is reported as [`Verification::Invalid`], like any
-/// other failed check — the return value is always the verdict.
-///
-/// The address is parsed with `Address::from_str(..).assume_checked()`, and
-/// the proof binds its `scriptPubKey` rather than the network. Callers that
-/// require a particular network must enforce it themselves.
-pub fn verify_simple_encoded(address: &str, message: &str, signature: &str) -> Verification {
-  match decode_simple(address, signature) {
-    Ok(Some((address, witness))) => verify_simple(&address, message, witness),
-    Ok(None) => Verification::Inconclusive,
-    Err(error) => Verification::Invalid(error),
+  /// The failure error, if this verdict is [`Verification::Invalid`].
+  pub fn error(&self) -> Option<&Error> {
+    match self {
+      Verification::Invalid(error) => Some(error),
+      _ => None,
+    }
+  }
+
+  /// Consumes the verdict, returning the failure error if it is
+  /// [`Verification::Invalid`].
+  pub fn into_error(self) -> Option<Error> {
+    match self {
+      Verification::Invalid(error) => Some(error),
+      _ => None,
+    }
+  }
+
+  /// The `(lock_time, sequence)` parameters the proof is valid at, if it is
+  /// [`Verification::Valid`].
+  pub fn lock_params(&self) -> Option<LockParams> {
+    match self {
+      Verification::Valid { time, age } => Some(LockParams {
+        lock_time: *time,
+        sequence: *age,
+      }),
+      _ => None,
+    }
+  }
+
+  /// Converts into a `Result` yielding `LockParams` on success.
+  ///
+  /// [`Verification::Inconclusive`] maps to [`VerifyError::Inconclusive`] and
+  /// [`Verification::Invalid`] maps to [`VerifyError::Invalid`], so callers
+  /// using `?` never accidentally accept an inconclusive proof.
+  pub fn into_result(self) -> std::result::Result<LockParams, VerifyError> {
+    match self {
+      Verification::Valid { time, age } => Ok(LockParams {
+        lock_time: time,
+        sequence: age,
+      }),
+      Verification::Inconclusive => Err(VerifyError::Inconclusive),
+      Verification::Invalid(source) => Err(VerifyError::Invalid { source }),
+    }
   }
 }
 
-/// Verifies the BIP-322 full from spec-compliant string encodings.
+/// Verifies a BIP-322 simple signature (Base64 with an optional `smp` prefix).
 ///
+/// `message` is arbitrary bytes: BIP-322 messages are not restricted to UTF-8.
 /// A malformed encoding is reported as [`Verification::Invalid`], like any
-/// other failed check — the return value is always the verdict.
+/// other failed check.
 ///
-/// The address is parsed with `Address::from_str(..).assume_checked()`, and
-/// the proof binds its `scriptPubKey` rather than the network. Callers that
-/// require a particular network must enforce it themselves.
-pub fn verify_full_encoded(address: &str, message: &str, to_sign: &str) -> Verification {
-  match decode_full(address, to_sign) {
-    Ok(Some((address, to_sign))) => verify_full(&address, message, to_sign),
-    Ok(None) => Verification::Inconclusive,
-    Err(error) => Verification::Invalid(error),
-  }
-}
-
-/// Verifies a BIP-322 full proof of funds.
-///
-/// See [`verify_pof`] for how each proven input's previous output is resolved.
-///
-/// A malformed encoding is reported as [`Verification::Invalid`], like any
-/// other failed check — the return value is always the verdict. A proof with
-/// more than [`MAX_PROOF_INPUTS`] inputs is [`Verification::Inconclusive`]
-/// without being decoded, as [`verify_pof`] reports it. A proof larger than
-/// [`MAX_POF_DECODED_SIZE`] is also [`Verification::Inconclusive`], since the
-/// limit is local policy rather than a BIP-322 validity rule.
-///
-/// The address is parsed with `Address::from_str(..).assume_checked()`, and
-/// the proof binds its `scriptPubKey` rather than the network. Callers that
-/// require a particular network must enforce it themselves.
-pub fn verify_pof_encoded(address: &str, message: &str, to_sign: &str) -> Verification {
-  match decode_pof(address, to_sign) {
-    Ok(Some((address, psbt))) => verify_pof(&address, message, psbt),
-    Ok(None) => Verification::Inconclusive,
-    Err(error) => Verification::Invalid(error),
-  }
-}
-
-/// Verifies the BIP-322 simple format.
-///
-/// Simple proofs are restricted to native segwit addresses. P2PKH and P2SH
-/// addresses require the full format because their spends also need a
-/// `scriptSig`.
+/// Simple signatures are restricted to native SegWit addresses (`P2WPKH`,
+/// `P2WSH`, `P2TR`) without timelocks. Verification binds `address`'s
+/// `scriptPubKey`, not its network prefix; callers requiring a particular
+/// network must check `address` themselves (e.g. `Address::require_network`).
 pub fn verify_simple(
   address: &Address,
   message: impl AsRef<[u8]>,
-  signature: Witness,
+  signature: &str,
+) -> Verification {
+  match decode_simple(address, signature) {
+    Ok(Some(witness)) => verify_witness(address, message, &witness),
+    Ok(None) => Verification::Inconclusive,
+    Err(error) => Verification::Invalid(error),
+  }
+}
+
+/// Verifies a BIP-322 full signature (Base64 with an optional `ful` prefix).
+///
+/// `message` is arbitrary bytes: BIP-322 messages are not restricted to UTF-8.
+/// A malformed encoding is reported as [`Verification::Invalid`], like any
+/// other failed check.
+///
+/// Verification binds `address`'s `scriptPubKey`, not its network prefix.
+pub fn verify_full(address: &Address, message: impl AsRef<[u8]>, to_sign: &str) -> Verification {
+  match decode_full(address, to_sign) {
+    Ok(Some(to_sign)) => verify_transaction(address, message, &to_sign),
+    Ok(None) => Verification::Inconclusive,
+    Err(error) => Verification::Invalid(error),
+  }
+}
+
+/// Verifies a BIP-322 proof-of-funds signature (Base64 finalized PSBT with an
+/// optional `pof` prefix).
+///
+/// **Important:** a `Valid` verdict here only means the signatures over the
+/// UTXO data *claimed inside the PSBT* are cryptographically valid. It does
+/// **not** mean those UTXOs exist, are unspent, or belong to the claim on any
+/// blockchain. Callers must verify each proven outpoint against the UTXO set.
+///
+/// See [`verify_psbt`] for how each proven input's previous output is resolved.
+///
+/// A malformed encoding is reported as [`Verification::Invalid`], like any
+/// other failed check. A proof with more than [`MAX_PROOF_INPUTS`] inputs or
+/// larger than [`MAX_POF_DECODED_SIZE`] is [`Verification::Inconclusive`].
+///
+/// Verification binds `address`'s `scriptPubKey`, not its network prefix.
+pub fn verify_pof(address: &Address, message: impl AsRef<[u8]>, to_sign: &str) -> Verification {
+  match decode_pof(to_sign) {
+    Ok(Some(psbt)) => verify_psbt(address, message, &psbt),
+    Ok(None) => Verification::Inconclusive,
+    Err(error) => Verification::Invalid(error),
+  }
+}
+
+/// Auto-detects a standard BIP-322 (or BIP-137 legacy) signature variant and
+/// verifies it, returning the detected [`Variant`] alongside the verdict.
+///
+/// Detection is deterministic — it never guesses by retrying on specific
+/// errors:
+/// - `smp`, `ful`, and `pof` prefixes select Simple, Full, and Proof of Funds
+///   respectively (mismatched or malformed payloads are `Invalid` for that
+///   variant, never retried as another variant).
+/// - Unprefixed payloads are classified by structure: PSBT magic selects
+///   Proof of Funds; exact consensus `Witness` encodings take precedence and
+///   select Simple (matching BIP-322's backwards-compat guidance); otherwise a
+///   65-byte BIP-137 header (`27..=42`) selects Legacy (where strict
+///   verification rejects SegWit flags `35..=42` with
+///   [`Error::InvalidRecoveryFlag`]), an exact non-empty consensus
+///   `Transaction` selects Full, and everything else is verified as Simple.
+///
+/// For non-standard wallet encodings (such as Xverse P2SH-P2WPKH simple
+/// witnesses or BIP-137 SegWit flags `35..=42`), see [`crate::compat::verify`].
+///
+/// **Proof of funds caveat:** if [`Variant::ProofOfFunds`] is returned, a
+/// `Valid` verdict only checks signatures over claimed UTXO data, not that the
+/// UTXOs exist or are unspent on-chain.
+pub fn verify(
+  address: &Address,
+  message: impl AsRef<[u8]>,
+  signature: &str,
+) -> (Variant, Verification) {
+  verify_auto(address, message, signature, false)
+}
+
+/// Variant detected from an explicit BIP-322 prefix or Base64 PSBT magic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrefixedVariant {
+  Simple,
+  Full,
+  ProofOfFunds,
+}
+
+impl PrefixedVariant {
+  pub(crate) const fn into_variant(self) -> Variant {
+    match self {
+      PrefixedVariant::Simple => Variant::Simple,
+      PrefixedVariant::Full => Variant::Full,
+      PrefixedVariant::ProofOfFunds => Variant::ProofOfFunds,
+    }
+  }
+}
+
+/// Variant detected structurally from decoded unprefixed non-PSBT bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnprefixedVariant {
+  Simple,
+  Full,
+  Legacy,
+}
+
+/// Detects an explicit BIP-322 variant prefix (`smp`, `ful`, `pof`) or
+/// unprefixed Base64 PSBT magic (`psbt\xff`).
+pub(crate) fn prefixed_or_pof_variant(encoded: &str) -> Option<PrefixedVariant> {
+  if encoded.starts_with(SIMPLE_SIGNATURE_PREFIX) {
+    Some(PrefixedVariant::Simple)
+  } else if encoded.starts_with(FULL_SIGNATURE_PREFIX) {
+    Some(PrefixedVariant::Full)
+  } else if encoded.starts_with(POF_SIGNATURE_PREFIX) || has_base64_psbt_magic(encoded) {
+    Some(PrefixedVariant::ProofOfFunds)
+  } else {
+    None
+  }
+}
+
+/// Classifies decoded bytes from an unprefixed, non-PSBT signature payload.
+///
+/// Exact consensus witnesses take precedence over Legacy/Full so a valid
+/// unprefixed simple witness can never be misclassified if its bytes also
+/// happen to parse as a 65-byte BIP-137 header or a non-segwit transaction.
+pub(crate) fn classify_unprefixed(bytes: &[u8]) -> UnprefixedVariant {
+  if !preflight::is_exact_witness(bytes) {
+    if bytes.len() == 65 && (27..=42).contains(&bytes[0]) {
+      return UnprefixedVariant::Legacy;
+    }
+    if preflight::is_exact_non_empty_transaction(bytes) {
+      return UnprefixedVariant::Full;
+    }
+  }
+  UnprefixedVariant::Simple
+}
+
+/// Shared auto-detection path for [`verify`] (`compat = false`) and
+/// [`crate::compat::verify`] (`compat = true`).
+pub(crate) fn verify_auto(
+  address: &Address,
+  message: impl AsRef<[u8]>,
+  signature: &str,
+  compat: bool,
+) -> (Variant, Verification) {
+  if let Some(variant) = prefixed_or_pof_variant(signature) {
+    let verdict = match variant {
+      PrefixedVariant::Simple => verify_simple(address, message, signature),
+      PrefixedVariant::Full => verify_full(address, message, signature),
+      PrefixedVariant::ProofOfFunds => verify_pof(address, message, signature),
+    };
+    return (variant.into_variant(), verdict);
+  }
+
+  if signature.len() > MAX_ENCODED_SIZE {
+    return (Variant::Simple, Verification::Invalid(Error::ToSignInvalid));
+  }
+
+  let bytes = match general_purpose::STANDARD.decode(signature) {
+    Ok(bytes) => bytes,
+    Err(source) => {
+      return (
+        Variant::Simple,
+        Verification::Invalid(Error::SignatureDecode {
+          source,
+          signature: error::truncate_for_error(signature),
+        }),
+      );
+    }
+  };
+
+  if bytes.len() > MAX_ENCODING_SIZE {
+    return (Variant::Simple, Verification::Invalid(Error::ToSignInvalid));
+  }
+
+  match classify_unprefixed(&bytes) {
+    UnprefixedVariant::Legacy => {
+      let verdict = if compat {
+        crate::compat::verify_bip137_bytes(address, message, &bytes)
+      } else {
+        verify_legacy_bytes(address, message, &bytes)
+      };
+      (Variant::Legacy, verdict)
+    }
+    UnprefixedVariant::Full => {
+      let verdict = match decode_tx_bytes(address, &bytes, signature) {
+        Ok(Some(to_sign)) => verify_transaction(address, message, &to_sign),
+        Ok(None) => Verification::Inconclusive,
+        Err(error) => Verification::Invalid(error),
+      };
+      (Variant::Full, verdict)
+    }
+    UnprefixedVariant::Simple => {
+      if compat && address.script_pubkey().is_p2sh() {
+        return (
+          Variant::Simple,
+          crate::compat::verify_p2sh_simple_bytes(address, message, &bytes),
+        );
+      }
+
+      if let Err(error) = require_simple_format(address) {
+        return (Variant::Simple, Verification::Invalid(error));
+      }
+
+      let verdict = match decode_witness_bytes(address, &bytes) {
+        Ok(Some(witness)) => verify_witness(address, message, &witness),
+        Ok(None) => Verification::Inconclusive,
+        Err(error) => Verification::Invalid(error),
+      };
+      (Variant::Simple, verdict)
+    }
+  }
+}
+
+/// Verifies a decoded BIP-322 simple [`Witness`].
+///
+/// Simple proofs are restricted to native SegWit addresses. P2PKH and P2SH
+/// addresses require the full format because their spends also need a
+/// `scriptSig`.
+pub fn verify_witness(
+  address: &Address,
+  message: impl AsRef<[u8]>,
+  signature: &Witness,
 ) -> Verification {
   if let Err(error) = require_simple_format(address) {
     return Verification::Invalid(error);
   }
 
-  let to_sign = create_to_sign(
+  let to_sign = create_to_sign_tx(
     &create_to_spend(address, &message),
-    Some(signature),
+    ScriptBuf::new(),
+    signature.clone(),
     LockParams::default(),
   )
-  .expect("to_spend from create_to_spend is valid")
-  .extract_tx()
-  .expect("extracting a freshly built transaction cannot fail");
+  .expect("to_spend from create_to_spend is valid");
 
-  verify_full(address, &message, to_sign)
+  verify_transaction(address, message, &to_sign)
 }
 
-/// Verifies the BIP-322 full format.
+/// Verifies a decoded BIP-322 full `to_sign` [`Transaction`].
 ///
 /// The `to_sign` transaction must have exactly one input, spending the
 /// `to_spend` challenge output. The BIP's basic validation says "at least
 /// one input", but additional inputs' prevouts cannot be resolved outside a
-/// PSBT — proving further inputs is what [`verify_pof`] is for — so a
+/// PSBT — proving further inputs is what [`verify_psbt`] is for — so a
 /// multi-input `to_sign` is rejected.
-pub fn verify_full(
+pub fn verify_transaction(
   address: &Address,
   message: impl AsRef<[u8]>,
-  to_sign: Transaction,
+  to_sign: &Transaction,
 ) -> Verification {
   let to_spend = create_to_spend(address, &message);
 
-  if !check_to_sign(&to_spend, &to_sign) {
+  if !check_to_sign(&to_spend, to_sign) {
     return Verification::Invalid(Error::ToSignInvalid);
   }
 
   // The challenge output carries no value, so `to_spend`'s only output is
   // exactly the previous output `to_sign` spends.
-  match parse_spends(&to_sign, &to_spend.output) {
-    Ok(spends) => verify_spends(&to_sign, &spends),
+  match parse_spends(to_sign, &to_spend.output) {
+    Ok(spends) => verify_spends(to_sign, &spends),
     Err(error) => Verification::Invalid(error),
   }
 }
@@ -181,7 +417,7 @@ fn check_to_sign(to_spend: &Transaction, to_sign: &Transaction) -> bool {
     && is_bip322_output(&to_sign.output)
 }
 
-/// Verifies a BIP-322 full proof of funds.
+/// Verifies a decoded BIP-322 proof-of-funds finalized [`Psbt`].
 ///
 /// Each proven input's previous output is taken from the PSBT's own
 /// `witness_utxo`, or from a `non_witness_utxo` on that input or on an
@@ -196,7 +432,7 @@ fn check_to_sign(to_spend: &Transaction, to_sign: &Transaction) -> bool {
 /// checks that it is internally consistent and signed for. Callers must
 /// independently confirm on-chain that each outpoint exists with the claimed
 /// script and value.
-pub fn verify_pof(address: &Address, message: impl AsRef<[u8]>, psbt: Psbt) -> Verification {
+pub fn verify_psbt(address: &Address, message: impl AsRef<[u8]>, psbt: &Psbt) -> Verification {
   // Legacy and third-party interpreter sighashes can require quadratic work.
   // Bound verification effort and report larger proofs as unverifiable rather
   // than returning a required-rule failure. This runs first, as it does for
@@ -229,7 +465,7 @@ pub fn verify_pof(address: &Address, message: impl AsRef<[u8]>, psbt: Psbt) -> V
   if unsigned_tx.input.len() < 2 || unsigned_tx.input[0].previous_output != to_spend_outpoint {
     return Verification::Invalid(Error::ToSignInvalid);
   }
-  if let Err(error) = validate_psbt_structure(&psbt) {
+  if let Err(error) = validate_psbt_structure(psbt) {
     return Verification::Invalid(error);
   }
 
@@ -237,7 +473,7 @@ pub fn verify_pof(address: &Address, message: impl AsRef<[u8]>, psbt: Psbt) -> V
     return Verification::Invalid(Error::ToSignInvalid);
   }
 
-  let resolver = match PrevoutResolver::new(&psbt) {
+  let resolver = match PrevoutResolver::new(psbt) {
     Ok(resolver) => resolver,
     Err(error) => return Verification::Invalid(error),
   };
@@ -251,9 +487,16 @@ pub fn verify_pof(address: &Address, message: impl AsRef<[u8]>, psbt: Psbt) -> V
   }
   let mut all_prevouts = Vec::with_capacity(unsigned_tx.input.len());
   all_prevouts.push(to_spend.output[0].clone());
+  let mut total = Amount::ZERO;
   for index in 1..unsigned_tx.input.len() {
     match resolver.resolve(index) {
-      Ok(prevout) => all_prevouts.push(prevout),
+      Ok(prevout) => {
+        let Some(sum) = checked_add_money(total, prevout.value) else {
+          return Verification::Invalid(Error::ToSignInvalid);
+        };
+        total = sum;
+        all_prevouts.push(prevout);
+      }
       Err(error) => return Verification::Invalid(error),
     }
   }
@@ -261,7 +504,7 @@ pub fn verify_pof(address: &Address, message: impl AsRef<[u8]>, psbt: Psbt) -> V
   let has_non_witness: Vec<bool> = (0..unsigned_tx.input.len())
     .map(|index| resolver.has_non_witness(index))
     .collect();
-  let to_sign = psbt.extract_tx_unchecked_fee_rate();
+  let to_sign = extract_tx_from_ref(psbt);
   if to_sign.weight() > bitcoin::Weight::MAX_BLOCK {
     return Verification::Invalid(Error::ToSignInvalid);
   }

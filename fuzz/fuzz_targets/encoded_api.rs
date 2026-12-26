@@ -4,9 +4,9 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use bip322::preflight::{self, Check, MAX_ENCODING_SIZE, MAX_WITNESS_ITEMS};
 use bip322::{
-  verify_full, verify_full_encoded, verify_legacy, verify_legacy_encoded, verify_pof,
-  verify_pof_encoded, verify_simple, verify_simple_encoded, FULL_SIGNATURE_PREFIX,
-  MAX_POF_DECODED_SIZE, MAX_PROOF_INPUTS, POF_SIGNATURE_PREFIX, SIMPLE_SIGNATURE_PREFIX,
+  verify_full, verify_legacy, verify_legacy_signature, verify_pof, verify_psbt, verify_simple,
+  verify_transaction, verify_witness, FULL_SIGNATURE_PREFIX, MAX_POF_DECODED_SIZE,
+  MAX_PROOF_INPUTS, POF_SIGNATURE_PREFIX, SIMPLE_SIGNATURE_PREFIX,
 };
 use bip322_differential::generators::{SpendTarget, SpendType};
 use bip322_differential::oracle::assert_verdict_parity;
@@ -16,8 +16,6 @@ use bitcoin::psbt::Psbt;
 use bitcoin::sign_message::MessageSignature;
 use bitcoin::{Address, Network, Transaction, Witness, WitnessProgram, WitnessVersion};
 use libfuzzer_sys::fuzz_target;
-use std::borrow::Cow;
-use std::str::FromStr;
 use std::sync::OnceLock;
 
 const MAX_LEGACY_ENCODED_SIZE: usize = base64_length(65);
@@ -28,68 +26,61 @@ const fn base64_length(bytes: usize) -> usize {
 
 /// Valid addresses spanning every script family so the fuzzer can reach decoding and
 /// verification even without guessing valid base58check/bech32 checksums.
-fn valid_addresses() -> &'static [String] {
-  static ADDRESSES: OnceLock<Vec<String>> = OnceLock::new();
+fn valid_addresses() -> &'static [Address] {
+  static ADDRESSES: OnceLock<Vec<Address>> = OnceLock::new();
   ADDRESSES.get_or_init(|| {
     let future_v2 = Address::from_witness_program(
       WitnessProgram::new(WitnessVersion::V2, &[0x42u8; 32]).unwrap(),
       Network::Bitcoin,
-    )
-    .to_string();
+    );
     vec![
-      SpendTarget::from_seed(SpendType::P2pkh, 1)
-        .address
-        .to_string(),
-      SpendTarget::from_seed(SpendType::P2shP2wpkh, 2)
-        .address
-        .to_string(),
-      SpendTarget::from_seed(SpendType::P2wpkhCompressed, 3)
-        .address
-        .to_string(),
-      SpendTarget::from_seed(SpendType::P2wshMultisig { m: 2, n: 2 }, 4)
-        .address
-        .to_string(),
-      SpendTarget::from_seed(SpendType::P2trKeyPath, 5)
-        .address
-        .to_string(),
+      SpendTarget::from_seed(SpendType::P2pkh, 1).address,
+      SpendTarget::from_seed(SpendType::P2shP2wpkh, 2).address,
+      SpendTarget::from_seed(SpendType::P2wpkhCompressed, 3).address,
+      SpendTarget::from_seed(SpendType::P2wshMultisig { m: 2, n: 2 }, 4).address,
+      SpendTarget::from_seed(SpendType::P2trKeyPath, 5).address,
       future_v2,
     ]
   })
 }
 
-fn split_msg_and_payload(rest: &[u8]) -> (Cow<'_, str>, &[u8]) {
+fn split_msg_and_payload(rest: &[u8]) -> (&[u8], &[u8]) {
   let mut parts = rest.splitn(2, |&b| b == 0);
-  let msg = String::from_utf8_lossy(parts.next().unwrap_or_default());
+  let msg = parts.next().unwrap_or_default();
   let payload = parts.next().unwrap_or_default();
   (msg, payload)
 }
 
 fuzz_target!(|data: &[u8]| {
   let Some((&header, rest)) = data.split_first() else {
-    check_all("", "", "", "", "", "");
+    let addr = &valid_addresses()[0];
+    check_all(addr, b"", "", "", "", "");
     return;
   };
 
-  let mode = header % 4;
-  if mode == 0 {
-    // Raw 3-way split on NUL: fuzzes address parsing, prefixes, base64, and UTF-8.
-    let mut parts = rest.splitn(3, |&b| b == 0);
-    let addr = String::from_utf8_lossy(parts.next().unwrap_or_default());
-    let msg = String::from_utf8_lossy(parts.next().unwrap_or_default());
-    let payload = String::from_utf8_lossy(parts.next().unwrap_or_default());
-    check_all(&addr, &msg, &payload, &payload, &payload, &payload);
-    return;
-  }
-
   let addrs = valid_addresses();
   let addr = &addrs[usize::from(header >> 2) % addrs.len()];
+  let mode = header % 4;
   let (msg, raw) = split_msg_and_payload(rest);
 
   match mode {
-    // Valid address + arbitrary UTF-8 message and text payload.
-    1 => {
+    // Valid address + arbitrary binary message and text payload.
+    0 => {
       let payload = String::from_utf8_lossy(raw);
-      check_all(addr, &msg, &payload, &payload, &payload, &payload);
+      check_all(addr, msg, &payload, &payload, &payload, &payload);
+    }
+    // Valid address + UTF-8 message and text payload.
+    1 => {
+      let msg_str = String::from_utf8_lossy(msg);
+      let payload = String::from_utf8_lossy(raw);
+      check_all(
+        addr,
+        msg_str.as_bytes(),
+        &payload,
+        &payload,
+        &payload,
+        &payload,
+      );
     }
     // Valid address + prefixed Base64 encoding of arbitrary binary bytes.
     2 => {
@@ -97,63 +88,120 @@ fuzz_target!(|data: &[u8]| {
       let smp = format!("{SIMPLE_SIGNATURE_PREFIX}{b64}");
       let ful = format!("{FULL_SIGNATURE_PREFIX}{b64}");
       let pof = format!("{POF_SIGNATURE_PREFIX}{b64}");
-      check_all(addr, &msg, &smp, &ful, &pof, &b64);
+      check_all(addr, msg, &smp, &ful, &pof, &b64);
     }
     // Valid address + unprefixed Base64 encoding of arbitrary binary bytes.
     _ => {
       let b64 = STANDARD.encode(raw);
-      check_all(addr, &msg, &b64, &b64, &b64, &b64);
+      check_all(addr, msg, &b64, &b64, &b64, &b64);
     }
   }
 });
 
 fn check_all(
-  addr_str: &str,
-  message: &str,
+  addr: &Address,
+  message: &[u8],
   simple_payload: &str,
   full_payload: &str,
   pof_payload: &str,
   legacy_payload: &str,
 ) {
-  let simple_encoded = verify_simple_encoded(addr_str, message, simple_payload);
-  let full_encoded = verify_full_encoded(addr_str, message, full_payload);
-  let pof_encoded = verify_pof_encoded(addr_str, message, pof_payload);
-  let legacy_encoded = verify_legacy_encoded(addr_str, message, legacy_payload);
-
-  let Some(addr) = Address::from_str(addr_str)
-    .ok()
-    .map(Address::assume_checked)
-  else {
-    assert!(
-      simple_encoded.is_invalid(),
-      "bad addr must be Invalid (simple): {simple_encoded:?}"
-    );
-    assert!(
-      full_encoded.is_invalid(),
-      "bad addr must be Invalid (full): {full_encoded:?}"
-    );
-    assert!(
-      pof_encoded.is_invalid(),
-      "bad addr must be Invalid (pof): {pof_encoded:?}"
-    );
-    assert!(
-      legacy_encoded.is_err(),
-      "bad addr must fail (legacy): {legacy_encoded:?}"
-    );
-    return;
-  };
+  let simple_encoded = verify_simple(addr, message, simple_payload);
+  let full_encoded = verify_full(addr, message, full_payload);
+  let pof_encoded = verify_pof(addr, message, pof_payload);
+  let legacy_encoded = verify_legacy(addr, message, legacy_payload);
 
   let is_v0 = addr.script_pubkey().witness_version() == Some(WitnessVersion::V0);
-  check_simple(&addr, is_v0, message, simple_payload, &simple_encoded);
-  check_full(&addr, is_v0, message, full_payload, &full_encoded);
-  check_pof(&addr, message, pof_payload, &pof_encoded);
-  check_legacy(&addr, message, legacy_payload, &legacy_encoded);
+  check_simple(addr, is_v0, message, simple_payload, &simple_encoded);
+  check_full(addr, is_v0, message, full_payload, &full_encoded);
+  check_pof(addr, message, pof_payload, &pof_encoded);
+  check_legacy(addr, message, legacy_payload, &legacy_encoded);
+
+  // Check auto-detection, Proof round-trip, and compat parity invariants.
+  let spk = addr.script_pubkey();
+  let is_non_compat_addr = !spk.is_p2sh() && !spk.is_p2wpkh() && !spk.is_p2pkh();
+
+  for s in [simple_payload, full_payload, pof_payload, legacy_payload] {
+    let (variant, verdict) = bip322::verify(addr, message, s);
+    let (c_variant, c_verdict) = bip322::compat::verify(addr, message, s);
+
+    // On non-compat addresses (P2TR, P2WSH, future witness versions), strict and
+    // compat auto-detection must agree on both variant and verdict for all payloads.
+    if is_non_compat_addr {
+      assert_eq!(variant, c_variant, "non-compat address variant mismatch");
+      assert_verdict_parity(&verdict, &c_verdict, "non-compat address verdict parity");
+    }
+
+    // Explicit BIP-322 prefixes must match both strict and compat verifiers.
+    if s.starts_with(SIMPLE_SIGNATURE_PREFIX) {
+      assert_eq!(variant, bip322::Variant::Simple);
+      assert_eq!(c_variant, bip322::Variant::Simple);
+      assert_verdict_parity(&verdict, &c_verdict, "compat smp prefix parity");
+    } else if s.starts_with(FULL_SIGNATURE_PREFIX) {
+      assert_eq!(variant, bip322::Variant::Full);
+      assert_eq!(c_variant, bip322::Variant::Full);
+      assert_verdict_parity(&verdict, &c_verdict, "compat ful prefix parity");
+    } else if s.starts_with(POF_SIGNATURE_PREFIX) {
+      assert_eq!(variant, bip322::Variant::ProofOfFunds);
+      assert_eq!(c_variant, bip322::Variant::ProofOfFunds);
+      assert_verdict_parity(&verdict, &c_verdict, "compat pof prefix parity");
+    }
+
+    if let Ok(proof) = bip322::Proof::from_base64(s) {
+      assert_eq!(proof.variant(), variant, "Proof vs verify variant mismatch");
+      let typed = proof.verify(addr, message);
+      assert_verdict_parity(&typed, &verdict, "Proof::from_base64 vs verify parity");
+      let claimed = proof.claimed_utxos();
+      if proof.variant() != bip322::Variant::ProofOfFunds {
+        assert!(
+          claimed.as_ref().is_ok_and(Vec::is_empty),
+          "non-PoF claimed_utxos must be Ok(empty): {claimed:?}"
+        );
+      } else if typed.is_valid() {
+        let utxos = claimed.expect("valid PoF must resolve claimed_utxos");
+        assert!(!utxos.is_empty(), "valid PoF must claim at least one UTXO");
+        let total = utxos
+          .iter()
+          .try_fold(bitcoin::Amount::ZERO, |acc, utxo| {
+            acc.checked_add(utxo.prevout.value)
+          })
+          .expect("valid PoF total must not overflow");
+        assert!(
+          total <= bitcoin::Amount::MAX_MONEY,
+          "valid PoF total must not exceed MAX_MONEY"
+        );
+      }
+      let canonical = proof.to_string();
+      assert_eq!(
+        canonical.parse::<bip322::Proof>().ok(),
+        Some(proof),
+        "Proof canonical round-trip failed"
+      );
+    }
+
+    let p2sh_direct = bip322::compat::verify_p2sh_simple(addr, message, s);
+    let p2sh_upgraded = match bip322::compat::upgrade_p2sh_simple_to_full(addr, message, s) {
+      Ok(proof) => proof.verify(addr, message),
+      Err(err) => bip322::Verification::Invalid(err),
+    };
+    assert_verdict_parity(
+      &p2sh_direct,
+      &p2sh_upgraded,
+      "compat verify_p2sh_simple vs upgrade parity",
+    );
+
+    let bip137 = bip322::compat::verify_bip137(addr, message, s);
+    if spk.is_p2pkh() {
+      let strict_legacy = verify_legacy(addr, message, s);
+      assert_verdict_parity(&bip137, &strict_legacy, "compat bip137 vs legacy on P2PKH");
+    }
+  }
 }
 
 fn check_simple(
   addr: &Address,
   is_v0: bool,
-  message: &str,
+  message: &[u8],
   payload: &str,
   encoded: &bip322::Verification,
 ) {
@@ -180,7 +228,7 @@ fn check_simple(
           let mut reader = bytes.as_slice();
           match Witness::consensus_decode_from_finite_reader(&mut reader) {
             Ok(witness) if reader.is_empty() => {
-              let typed = verify_simple(addr, message, witness);
+              let typed = verify_witness(addr, message, &witness);
               assert_verdict_parity(&typed, encoded, "encoded_api simple");
             }
             _ => assert!(
@@ -197,7 +245,7 @@ fn check_simple(
 fn check_full(
   addr: &Address,
   is_v0: bool,
-  message: &str,
+  message: &[u8],
   payload: &str,
   encoded: &bip322::Verification,
 ) {
@@ -216,7 +264,7 @@ fn check_full(
           let mut reader = bytes.as_slice();
           match Transaction::consensus_decode_from_finite_reader(&mut reader) {
             Ok(to_sign) if reader.is_empty() => {
-              let typed = verify_full(addr, message, to_sign);
+              let typed = verify_transaction(addr, message, &to_sign);
               assert_verdict_parity(&typed, encoded, "encoded_api full");
             }
             _ => assert!(
@@ -230,7 +278,7 @@ fn check_full(
   }
 }
 
-fn check_pof(addr: &Address, message: &str, payload: &str, encoded: &bip322::Verification) {
+fn check_pof(addr: &Address, message: &[u8], payload: &str, encoded: &bip322::Verification) {
   match decode_prefixed_base64(payload, POF_SIGNATURE_PREFIX, MAX_POF_DECODED_SIZE) {
     PayloadDecode::PrefixMismatch | PayloadDecode::InvalidBase64 => {
       assert!(
@@ -268,7 +316,7 @@ fn check_pof(addr: &Address, message: &str, payload: &str, encoded: &bip322::Ver
         let mut reader = bytes.as_slice();
         match Psbt::deserialize_from_reader(&mut reader) {
           Ok(psbt) if reader.is_empty() => {
-            let typed = verify_pof(addr, message, psbt);
+            let typed = verify_psbt(addr, message, &psbt);
             assert_verdict_parity(&typed, encoded, "encoded_api pof");
           }
           _ => assert!(
@@ -281,26 +329,35 @@ fn check_pof(addr: &Address, message: &str, payload: &str, encoded: &bip322::Ver
   }
 }
 
-fn check_legacy(addr: &Address, message: &str, payload: &str, encoded: &Result<(), bip322::Error>) {
+fn check_legacy(addr: &Address, message: &[u8], payload: &str, encoded: &bip322::Verification) {
+  if payload.starts_with(SIMPLE_SIGNATURE_PREFIX)
+    || payload.starts_with(FULL_SIGNATURE_PREFIX)
+    || payload.starts_with(POF_SIGNATURE_PREFIX)
+  {
+    assert!(
+      encoded.is_invalid(),
+      "BIP-322 prefixed legacy sig must be Invalid"
+    );
+    return;
+  }
   if payload.len() > MAX_LEGACY_ENCODED_SIZE {
-    assert!(encoded.is_err(), "oversized legacy sig must fail");
+    assert!(encoded.is_invalid(), "oversized legacy sig must be Invalid");
     return;
   }
   match STANDARD.decode(payload) {
     Ok(bytes) if bytes.len() == 65 && (27..=34).contains(&bytes[0]) => {
       match MessageSignature::from_slice(&bytes) {
         Ok(sig) => {
-          let typed = verify_legacy(addr, message, sig);
-          assert_eq!(
-            encoded.is_ok(),
-            typed.is_ok(),
-            "encoded_api legacy parity mismatch: typed={typed:?}, encoded={encoded:?}"
-          );
+          let typed = verify_legacy_signature(addr, message, &sig);
+          assert_verdict_parity(&typed, encoded, "encoded_api legacy");
         }
-        Err(_) => assert!(encoded.is_err(), "undecodable legacy sig must fail"),
+        Err(_) => assert!(
+          encoded.is_invalid(),
+          "undecodable legacy sig must be Invalid"
+        ),
       }
     }
-    _ => assert!(encoded.is_err(), "malformed legacy sig must fail"),
+    _ => assert!(encoded.is_invalid(), "malformed legacy sig must be Invalid"),
   }
 }
 

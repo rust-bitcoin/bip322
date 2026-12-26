@@ -1,7 +1,7 @@
 use super::*;
 
-/// Signs input.
-pub(super) fn sign_input(
+/// Signs a single input of a BIP-322 `to_sign` PSBT.
+pub(crate) fn sign_input(
   to_sign: &mut Psbt,
   prevouts: &[TxOut],
   private_keys: &[PrivateKey],
@@ -41,6 +41,14 @@ pub(super) fn sign_input(
     )?
   } else if spk.is_p2sh() {
     match witness_script {
+      Some(ws) if ws.is_p2wpkh() && *spk == ScriptBuf::new_p2sh(&ws.script_hash()) => {
+        create_message_signature_p2sh_p2wpkh(
+          to_sign,
+          single_key(private_keys)?,
+          &prevouts[input_index],
+          input_index,
+        )?
+      }
       Some(ws) => {
         let p2wsh_redeem = ScriptBuf::new_p2wsh(&ws.wscript_hash());
 
@@ -92,7 +100,7 @@ pub(super) fn sign_input(
 }
 
 /// Sign for native P2WPKH inputs.
-pub fn create_message_signature_p2wpkh(
+pub(crate) fn create_message_signature_p2wpkh(
   to_sign: &Psbt,
   private_key: &PrivateKey,
   prevout: &TxOut,
@@ -127,7 +135,7 @@ pub fn create_message_signature_p2wpkh(
 
 /// Sign for P2SH-wrapped P2WPKH inputs, setting `final_script_sig` on
 /// `to_sign` and returning the witness.
-pub fn create_message_signature_p2sh_p2wpkh(
+pub(crate) fn create_message_signature_p2sh_p2wpkh(
   to_sign: &mut Psbt,
   private_key: &PrivateKey,
   prevout: &TxOut,
@@ -199,8 +207,27 @@ fn sign_p2wpkh_witness(
   Ok(witness)
 }
 
+/// A temporary secp256k1 [`Keypair`] erased on drop.
+pub(crate) struct TemporaryKeypair(Keypair);
+
+impl TemporaryKeypair {
+  pub(crate) fn new(keypair: Keypair) -> Self {
+    Self(keypair)
+  }
+
+  pub(crate) fn as_keypair(&self) -> &Keypair {
+    &self.0
+  }
+}
+
+impl Drop for TemporaryKeypair {
+  fn drop(&mut self) {
+    self.0.non_secure_erase();
+  }
+}
+
 /// Sign for taproot inputs
-pub fn create_message_signature_taproot(
+pub(crate) fn create_message_signature_taproot(
   to_sign: &Psbt,
   private_key: &PrivateKey,
   prevouts: &[TxOut],
@@ -211,27 +238,25 @@ pub fn create_message_signature_taproot(
     return Err(Error::ToSignInvalid);
   }
 
-  let mut to_sign = to_sign.clone();
-
   let secp = Secp256k1::new();
-  let key_pair = Keypair::from_secret_key(&secp, &private_key.inner);
+  let internal = TemporaryKeypair::new(Keypair::from_secret_key(&secp, &private_key.inner));
 
-  let (x_only_public_key, _parity) = XOnlyPublicKey::from_keypair(&key_pair);
-  to_sign.inputs[input_index].tap_internal_key = Some(x_only_public_key);
+  let sighash_type = TapSighashType::Default;
 
-  let sighash_type = TapSighashType::All;
-
-  let mut sighash_cache = SighashCache::new(to_sign.unsigned_tx.clone());
+  let mut sighash_cache = SighashCache::new(&to_sign.unsigned_tx);
 
   let sighash = sighash_cache
     .taproot_key_spend_signature_hash(input_index, &sighash::Prevouts::All(prevouts), sighash_type)
     .map_err(|_| Error::ToSignInvalid)?;
 
-  let key_pair = key_pair
-    .tap_tweak(&secp, to_sign.inputs[input_index].tap_merkle_root)
-    .to_keypair();
+  let tweaked = TemporaryKeypair::new(
+    internal
+      .as_keypair()
+      .tap_tweak(&secp, to_sign.inputs[input_index].tap_merkle_root)
+      .to_keypair(),
+  );
 
-  let (output_key, _parity) = XOnlyPublicKey::from_keypair(&key_pair);
+  let (output_key, _parity) = XOnlyPublicKey::from_keypair(tweaked.as_keypair());
   if prevouts[input_index].script_pubkey
     != ScriptBuf::new_p2tr_tweaked(output_key.dangerous_assume_tweaked())
   {
@@ -242,21 +267,18 @@ pub fn create_message_signature_taproot(
     secp.sign_schnorr_with_aux_rand(
       &secp256k1::Message::from_digest_slice(sighash.as_ref())
         .expect("should be cryptographically secure hash"),
-      &key_pair,
+      tweaked.as_keypair(),
       &aux_rand,
     )
   } else {
     secp.sign_schnorr_no_aux_rand(
       &secp256k1::Message::from_digest_slice(sighash.as_ref())
         .expect("should be cryptographically secure hash"),
-      &key_pair,
+      tweaked.as_keypair(),
     )
   };
 
-  let witness = sighash_cache
-    .witness_mut(input_index)
-    .ok_or(Error::ToSignInvalid)?;
-
+  let mut witness = Witness::new();
   witness.push(
     bitcoin::taproot::Signature {
       signature,
@@ -265,11 +287,11 @@ pub fn create_message_signature_taproot(
     .to_vec(),
   );
 
-  Ok(witness.to_owned())
+  Ok(witness)
 }
 
 /// Sign for native P2WSH multisig inputs.
-pub fn create_message_signature_p2wsh(
+pub(crate) fn create_message_signature_p2wsh(
   to_sign: &Psbt,
   private_keys: &[PrivateKey],
   witness_script: &ScriptBuf,
@@ -295,7 +317,7 @@ pub fn create_message_signature_p2wsh(
 
 /// Sign for P2SH-wrapped P2WSH multisig inputs, setting `final_script_sig` on
 /// `to_sign` and returning the witness.
-pub fn create_message_signature_p2sh_p2wsh(
+pub(crate) fn create_message_signature_p2sh_p2wsh(
   to_sign: &mut Psbt,
   private_keys: &[PrivateKey],
   witness_script: &ScriptBuf,
@@ -358,7 +380,7 @@ fn sign_p2wsh_witness(
 
 /// Sign for bare P2SH multisig inputs, setting `final_script_sig` on `to_sign`
 /// and returning an empty witness.
-pub fn create_message_signature_p2sh_multisig(
+pub(crate) fn create_message_signature_p2sh_multisig(
   to_sign: &mut Psbt,
   private_keys: &[PrivateKey],
   redeem_script: &ScriptBuf,
@@ -407,7 +429,7 @@ pub fn create_message_signature_p2sh_multisig(
 
 /// Sign for P2PKH inputs, setting `final_script_sig` on `to_sign` and
 /// returning an empty witness.
-pub fn create_message_signature_p2pkh(
+pub(crate) fn create_message_signature_p2pkh(
   to_sign: &mut Psbt,
   private_key: &PrivateKey,
   prevout: &TxOut,

@@ -3,16 +3,23 @@ watch +args='test':
 
 clippy:
   cargo clippy --all --all-targets -- --deny warnings
+  cargo clippy --manifest-path differential/Cargo.toml --all-targets -- --deny warnings
+  cargo clippy --manifest-path fuzz/Cargo.toml --all-targets -- --deny warnings
 
 ci: clippy differential
   cargo fmt -- --check
+  cargo fmt --manifest-path differential/Cargo.toml -- --check
+  cargo fmt --manifest-path fuzz/Cargo.toml -- --check
   cargo test --all
-  cargo run --example simple_sign_verify_encoded
+  cargo run --example simple_sign_verify
   cargo run --example multisig_psbt
   cargo run --example proof_of_funds
+  cargo run --example verify_auto
 
 fmt:
   cargo fmt --all
+  cargo fmt --manifest-path differential/Cargo.toml --all
+  cargo fmt --manifest-path fuzz/Cargo.toml --all
 
 doc:
   cargo doc --all --open

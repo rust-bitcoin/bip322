@@ -30,3 +30,15 @@ pub(crate) fn validate_psbt_structure(psbt: &Psbt) -> Result<()> {
   }
   validate_outpoints(&psbt.unsigned_tx)
 }
+
+/// Extracts the finalized transaction from a borrowed PSBT without cloning
+/// `non_witness_utxo` or `unknown` maps.
+pub(crate) fn extract_tx_from_ref(psbt: &Psbt) -> Transaction {
+  debug_assert_eq!(psbt.unsigned_tx.input.len(), psbt.inputs.len());
+  let mut tx = psbt.unsigned_tx.clone();
+  for (txin, psbt_in) in tx.input.iter_mut().zip(&psbt.inputs) {
+    txin.script_sig = psbt_in.final_script_sig.clone().unwrap_or_default();
+    txin.witness = psbt_in.final_script_witness.clone().unwrap_or_default();
+  }
+  tx
+}

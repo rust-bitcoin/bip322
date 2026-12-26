@@ -1,18 +1,47 @@
 use super::*;
 
-/// Builds an unsigned BIP-322 PSBT for the given address and message, with
-/// UTXO and script fields set so signers can produce partial signatures.
-/// `witness_script` is the multisig witness or redeem script for the
-/// challenge. `inputs` are additional UTXOs to prove control of, making this
-/// a proof of funds.
+/// Builds an unsigned single-input BIP-322 message-signing PSBT with UTXO and
+/// script fields set and the `PSBT_GLOBAL_GENERIC_SIGNED_MESSAGE` (`0x09`)
+/// field populated so wallets and PSBT signers recognize it as a message
+/// signing request (not a spendable transaction).
+///
+/// This is the front door for PSBT-based message signing (BIP-174 roles):
+/// pass `None` for `witness_script` for single-sig addresses (`P2WPKH`,
+/// `P2TR`, `P2SH-P2WPKH`, `P2PKH`) and `Some(script)` for multisig. Sign with
+/// [`crate::sign_bip322_psbt_input`] or an external wallet (e.g. Xverse or
+/// Bitcoin Core `walletprocesspsbt`), then assemble with
+/// [`crate::finalize_bip322_psbt`].
+///
+/// `message` is `&str` because PSBT field `0x09` is specified as UTF-8.
+/// For additional proven UTXOs (proof of funds) or custom timelocks, use
+/// [`create_bip322_psbt_with_options`].
 pub fn create_bip322_psbt(
   address: &Address,
-  message: impl AsRef<[u8]>,
+  message: &str,
   witness_script: Option<&ScriptBuf>,
-  inputs: &[ProofInput],
-  locks: LockParams,
 ) -> Result<Psbt> {
-  let (_, mut psbt) = create_proof_psbt(address, message.as_ref(), witness_script, inputs, locks)?;
+  create_bip322_psbt_with_options(
+    address,
+    message,
+    &[],
+    SignOptions {
+      witness_script,
+      locks: LockParams::default(),
+    },
+  )
+}
+
+/// Builds an unsigned BIP-322 PSBT with explicit proof inputs and
+/// [`SignOptions`]. `inputs` are additional UTXOs to prove control of (making
+/// this a proof of funds); pass `&[]` for a message-only proof.
+pub fn create_bip322_psbt_with_options(
+  address: &Address,
+  message: &str,
+  inputs: &[ProofInput],
+  options: SignOptions,
+) -> Result<Psbt> {
+  let witness_script = options.witness_script;
+  let (_, mut psbt) = create_proof_psbt(address, message, witness_script, inputs, options.locks)?;
 
   for (proof_index, input) in inputs.iter().enumerate() {
     if let Some(script) = &input.witness_script {

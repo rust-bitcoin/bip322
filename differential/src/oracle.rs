@@ -13,9 +13,9 @@
 use base64::engine::general_purpose;
 use base64::Engine;
 use bip322::{
-  create_to_sign, create_to_spend, verify_full, verify_full_encoded, verify_pof,
-  verify_pof_encoded, verify_simple, verify_simple_encoded, LockParams, Verification,
-  FULL_SIGNATURE_PREFIX, POF_SIGNATURE_PREFIX, SIMPLE_SIGNATURE_PREFIX,
+  create_to_sign, create_to_spend, verify_full, verify_pof, verify_psbt, verify_simple,
+  verify_transaction, verify_witness, LockParams, Verification, FULL_SIGNATURE_PREFIX,
+  POF_SIGNATURE_PREFIX, SIMPLE_SIGNATURE_PREFIX,
 };
 use bitcoin::absolute::LockTime;
 use bitcoin::consensus::encode;
@@ -256,9 +256,8 @@ pub fn check_simple(
     .extract_tx()
     .expect("extracting freshly built to_sign cannot fail");
 
-  let verdict = verify_simple(address, message, witness.clone());
-  let encoded_verdict =
-    verify_simple_encoded(&address.to_string(), message, &encode_simple(witness));
+  let verdict = verify_witness(address, message, witness);
+  let encoded_verdict = verify_simple(address, message, &encode_simple(witness));
   assert_verdict_parity(&verdict, &encoded_verdict, context);
 
   let kernel = assert_differential(
@@ -282,8 +281,8 @@ pub fn check_full(
   context: &str,
 ) -> (Verification, KernelOutcome) {
   let to_spend = create_to_spend(address, message);
-  let verdict = verify_full(address, message, to_sign.clone());
-  let encoded_verdict = verify_full_encoded(&address.to_string(), message, &encode_full(to_sign));
+  let verdict = verify_transaction(address, message, to_sign);
+  let encoded_verdict = verify_full(address, message, &encode_full(to_sign));
   assert_verdict_parity(&verdict, &encoded_verdict, context);
 
   let kernel = assert_differential(
@@ -307,8 +306,8 @@ pub fn check_pof(
   satisfies_strict_rules: bool,
   context: &str,
 ) -> (Verification, KernelOutcome) {
-  let verdict = verify_pof(address, message, psbt.clone());
-  let encoded_verdict = verify_pof_encoded(&address.to_string(), message, &encode_pof(psbt));
+  let verdict = verify_psbt(address, message, psbt);
+  let encoded_verdict = verify_pof(address, message, &encode_pof(psbt));
   assert_verdict_parity(&verdict, &encoded_verdict, context);
 
   let to_sign = psbt.clone().extract_tx_unchecked_fee_rate();

@@ -62,7 +62,24 @@ pub fn transaction(bytes: &[u8]) -> bool {
 /// Checks a consensus-encoded transaction with at most `max_items` items per
 /// witness when `max_items` is set.
 pub fn transaction_with_limit(bytes: &[u8], max_items: Option<usize>) -> Check<()> {
-  check(Cursor::new(bytes).transaction(max_items))
+  check(Cursor::new(bytes).transaction(max_items).map(|_| ()))
+}
+
+/// Whether `bytes` is an exact (no trailing bytes) consensus encoding of a
+/// transaction with at least one input and one output. Never allocates.
+pub(crate) fn is_exact_non_empty_transaction(bytes: &[u8]) -> bool {
+  let mut cursor = Cursor::new(bytes);
+  matches!(
+    cursor.transaction(None),
+    Ok((inputs, outputs)) if inputs > 0 && outputs > 0 && cursor.remaining() == 0
+  )
+}
+
+/// Whether `bytes` is an exact (no trailing bytes) consensus encoding of a
+/// witness. Never allocates.
+pub(crate) fn is_exact_witness(bytes: &[u8]) -> bool {
+  let mut cursor = Cursor::new(bytes);
+  cursor.witness(None).is_ok() && cursor.remaining() == 0
 }
 
 fn check(result: Result<(), PreflightError>) -> Check<()> {
@@ -270,22 +287,26 @@ impl<'a> Cursor<'a> {
   }
 
   /// A transaction, which rust-bitcoin reads in the BIP-144 witness
-  /// serialization when the input count is zero.
-  fn transaction(&mut self, max_items: Option<usize>) -> Result<(), PreflightError> {
+  /// serialization when the input count is zero. Returns `(inputs, outputs)`.
+  fn transaction(&mut self, max_items: Option<usize>) -> Result<(u64, u64), PreflightError> {
     self.skip(4).ok_or(PreflightError::Malformed)?;
-    if self.inputs().ok_or(PreflightError::Malformed)? == 0 {
+    let first_inputs = self.inputs().ok_or(PreflightError::Malformed)?;
+    let (inputs, outputs) = if first_inputs == 0 {
       if self.take(1).ok_or(PreflightError::Malformed)? != [1] {
         return Err(PreflightError::Malformed);
       }
       let inputs = self.inputs().ok_or(PreflightError::Malformed)?;
-      self.outputs().ok_or(PreflightError::Malformed)?;
+      let outputs = self.outputs().ok_or(PreflightError::Malformed)?;
       for _ in 0..inputs {
         self.witness(max_items)?;
       }
+      (inputs, outputs)
     } else {
-      self.outputs().ok_or(PreflightError::Malformed)?;
-    }
-    self.skip(4).ok_or(PreflightError::Malformed)
+      let outputs = self.outputs().ok_or(PreflightError::Malformed)?;
+      (first_inputs, outputs)
+    };
+    self.skip(4).ok_or(PreflightError::Malformed)?;
+    Ok((inputs, outputs))
   }
 
   /// A PSBT's unsigned transaction, which rust-bitcoin reads without the

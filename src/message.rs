@@ -90,12 +90,17 @@ pub fn create_to_spend_from_script(
   }
 }
 
-/// Create the `to_sign` transaction.
+/// Create the unsigned `to_sign` PSBT for a single-input full proof.
 ///
-/// Validates that `to_spend` matches the BIP-322 virtual transaction format
-/// (version 0, zero lock time, a single null-outpoint input with `OP_0 <32-byte
-/// hash>` `scriptSig`, sequence 0, empty witness, and a single zero-value
-/// output), returning [`Error::ToSpendInvalid`] otherwise.
+/// This is a low-level builder: it does not set the `scriptSig` (required for
+/// P2SH and P2PKH spends) and does not set the PSBT message field (`0x09`).
+/// For a PSBT to hand to a signer or wallet, use [`crate::create_bip322_psbt`],
+/// which sets field `0x09` and the script metadata a signer needs. To build a
+/// final `to_sign` [`Transaction`] directly (including `scriptSig`), use
+/// [`create_to_sign_tx`].
+///
+/// Validates that `to_spend` matches the BIP-322 virtual transaction format,
+/// returning [`Error::ToSpendInvalid`] otherwise.
 pub fn create_to_sign(
   to_spend: &Transaction,
   witness: Option<Witness>,
@@ -109,10 +114,31 @@ pub fn create_to_sign(
     .expect("unsigned transaction has empty script_sigs and witnesses");
 
   psbt.inputs[0].witness_utxo = Some(to_spend.output[0].clone());
-
   psbt.inputs[0].final_script_witness = witness;
 
   Ok(psbt)
+}
+
+/// Create a `to_sign` [`Transaction`] directly from its `scriptSig`, witness,
+/// and timelocks, without a PSBT round-trip.
+///
+/// Pass an empty `ScriptBuf` for `script_sig` on native SegWit and Taproot
+/// spends; P2SH and P2PKH spends push their redeem script (or signature and
+/// public key) in `script_sig`.
+pub fn create_to_sign_tx(
+  to_spend: &Transaction,
+  script_sig: ScriptBuf,
+  witness: Witness,
+  locks: LockParams,
+) -> Result<Transaction> {
+  if !is_valid_to_spend(to_spend) {
+    return Err(Error::ToSpendInvalid);
+  }
+
+  let mut tx = to_sign_transaction(to_spend, &[], locks);
+  tx.input[0].script_sig = script_sig;
+  tx.input[0].witness = witness;
+  Ok(tx)
 }
 
 fn is_valid_to_spend(to_spend: &Transaction) -> bool {
@@ -176,12 +202,11 @@ fn to_sign_transaction(
 /// [`create_bip322_psbt`]; returns `to_spend` alongside.
 pub(crate) fn create_proof_psbt(
   address: &Address,
-  message: &[u8],
+  message: &str,
   witness_script: Option<&ScriptBuf>,
   proof_inputs: &[ProofInput],
   locks: LockParams,
 ) -> Result<(Transaction, Psbt)> {
-  std::str::from_utf8(message).map_err(|_| Error::MessageNotUtf8)?;
   check_input_count(proof_inputs.len().saturating_add(1))?;
 
   let to_spend = create_to_spend(address, message);
@@ -191,7 +216,9 @@ pub(crate) fn create_proof_psbt(
 
   // rust-bitcoin has no typed field for PSBT_GLOBAL_GENERIC_SIGNED_MESSAGE
   // yet, so it goes in the unknown map. Switch once upstream adds one.
-  psbt.unknown.insert(signed_message_key(), message.to_vec());
+  psbt
+    .unknown
+    .insert(signed_message_key(), message.as_bytes().to_vec());
 
   // BIP-174: a segwit challenge carries its witness_utxo, a legacy one the
   // full to_spend transaction.
@@ -203,7 +230,19 @@ pub(crate) fn create_proof_psbt(
     psbt.inputs[0].non_witness_utxo = Some(to_spend.clone());
   }
 
+  let mut total = Amount::ZERO;
   for (index, input) in proof_inputs.iter().enumerate() {
+    if input.prevout.value > Amount::MAX_MONEY {
+      return Err(Error::InvalidProofInput {
+        index,
+        reason: "prevout value exceeds MAX_MONEY".into(),
+      });
+    }
+    total =
+      checked_add_money(total, input.prevout.value).ok_or_else(|| Error::InvalidProofInput {
+        index,
+        reason: "total proven value exceeds MAX_MONEY".into(),
+      })?;
     set_proof_input_utxo(&mut psbt.inputs[index + 1], input, index)?;
   }
 
@@ -287,50 +326,98 @@ pub(crate) fn signed_message_key() -> bitcoin::psbt::raw::Key {
   }
 }
 
-pub(crate) fn parse_address(address: &str) -> Result<Address> {
-  Ok(
-    Address::from_str(address)
-      .context(error::AddressParse { address })?
-      .assume_checked(),
+/// The BIP-137 double-SHA256 message hash for arbitrary message bytes.
+pub(crate) fn signed_msg_hash_bytes(message: impl AsRef<[u8]>) -> bitcoin::hashes::sha256d::Hash {
+  let message = message.as_ref();
+  let mut engine = bitcoin::hashes::sha256d::Hash::engine();
+  engine.input(bitcoin::sign_message::BITCOIN_SIGNED_MSG_PREFIX);
+  bitcoin::consensus::encode::VarInt(message.len() as u64)
+    .consensus_encode(&mut engine)
+    .expect("hash engines do not fail");
+  engine.input(message);
+  bitcoin::hashes::sha256d::Hash::from_engine(engine)
+}
+
+/// Whether `encoded` begins with Base64-encoded PSBT magic (`b"psbt\xff"`),
+/// checked on the stack from the first 8 characters without allocating.
+pub(crate) fn has_base64_psbt_magic(encoded: &str) -> bool {
+  let Some(prefix) = encoded.as_bytes().get(..8) else {
+    return false;
+  };
+  let mut decoded = [0u8; 6];
+  matches!(
+    general_purpose::STANDARD.decode_slice(prefix, &mut decoded),
+    Ok(n) if n >= 5 && decoded.starts_with(b"psbt\xff")
   )
 }
 
-/// Encodes a proof as its variant prefix followed by base64.
-pub(crate) fn encode_payload(prefix: &str, payload: &[u8]) -> String {
-  format!("{prefix}{}", general_purpose::STANDARD.encode(payload))
+/// Expected BIP-322 prefix domain when decoding an encoded signature string.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExpectedPrefix {
+  Simple,
+  Full,
+  ProofOfFunds,
+  Legacy,
+  Unprefixed,
 }
 
-/// Strips the variant prefix from an encoded proof and decodes the base64
-/// payload, returning both the payload text and its bytes. `context` builds
-/// the decode error from the payload text.
-pub(crate) fn decode_payload<'a, C>(
-  encoded: &'a str,
-  prefix: &str,
-  context: impl FnOnce(&'a str) -> C,
-) -> Result<(&'a str, Vec<u8>)>
+impl ExpectedPrefix {
+  const fn prefix(self) -> Option<&'static str> {
+    match self {
+      Self::Simple => Some(SIMPLE_SIGNATURE_PREFIX),
+      Self::Full => Some(FULL_SIGNATURE_PREFIX),
+      Self::ProofOfFunds => Some(POF_SIGNATURE_PREFIX),
+      Self::Legacy | Self::Unprefixed => None,
+    }
+  }
+
+  const fn name(self) -> &'static str {
+    match self {
+      Self::Simple => Variant::Simple.as_str(),
+      Self::Full => Variant::Full.as_str(),
+      Self::ProofOfFunds => Variant::ProofOfFunds.as_str(),
+      Self::Legacy => Variant::Legacy.as_str(),
+      Self::Unprefixed => "unprefixed",
+    }
+  }
+}
+
+/// Strips the variant prefix from an encoded proof, checks `max_encoded_size`
+/// (returning `Ok(None)` when exceeded), and decodes the Base64 payload,
+/// returning both the stripped payload text and its decoded bytes. `context`
+/// builds the decode error from the truncated payload text.
+pub(crate) fn decode_bounded_payload<C>(
+  encoded: &str,
+  expected: ExpectedPrefix,
+  max_encoded_size: usize,
+  context: impl FnOnce(String) -> C,
+) -> Result<Option<(&str, Vec<u8>)>>
 where
   C: snafu::IntoError<Error, Source = base64::DecodeError>,
 {
-  let payload = strip_variant_prefix(encoded, prefix)?;
+  let payload = strip_variant_prefix(encoded, expected)?;
+  if payload.len() > max_encoded_size {
+    return Ok(None);
+  }
   let bytes = general_purpose::STANDARD
     .decode(payload)
-    .context(context(payload))?;
-  Ok((payload, bytes))
+    .with_context(|_| context(error::truncate_for_error(payload)))?;
+  Ok(Some((payload, bytes)))
 }
 
 /// Strips the variant prefix, rejecting a signature encoded for a different variant.
 /// An unprefixed signature is returned unchanged.
-pub(crate) fn strip_variant_prefix<'a>(signature: &'a str, expected: &str) -> Result<&'a str> {
-  for prefix in [
-    SIMPLE_SIGNATURE_PREFIX,
-    FULL_SIGNATURE_PREFIX,
-    POF_SIGNATURE_PREFIX,
+pub(crate) fn strip_variant_prefix(signature: &str, expected: ExpectedPrefix) -> Result<&str> {
+  for (prefix, variant) in [
+    (SIMPLE_SIGNATURE_PREFIX, Variant::Simple),
+    (FULL_SIGNATURE_PREFIX, Variant::Full),
+    (POF_SIGNATURE_PREFIX, Variant::ProofOfFunds),
   ] {
     if let Some(rest) = signature.strip_prefix(prefix) {
-      if prefix != expected {
+      if Some(prefix) != expected.prefix() {
         return Err(Error::SignatureVariantMismatch {
-          expected: expected.into(),
-          found: prefix.into(),
+          expected: expected.name().into(),
+          found: variant.as_str().into(),
         });
       }
       return Ok(rest);
