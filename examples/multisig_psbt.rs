@@ -6,9 +6,9 @@ use {
   base64::{engine::general_purpose, Engine},
   bip322::{
     create_bip322_psbt, detect_bip322_psbt, finalize_bip322_psbt, sign_bip322_psbt_input,
-    verify_full_encoded, LockParams,
+    verify_full_encoded, Proof,
   },
-  bitcoin::{psbt::Psbt, Address, PrivateKey, ScriptBuf},
+  bitcoin::{psbt::Psbt, Address, Network, PrivateKey, ScriptBuf},
   std::str::FromStr,
 };
 
@@ -24,12 +24,11 @@ fn cosigner_sign(request: &str, wif: &str) -> String {
   let mut psbt = Psbt::deserialize(&general_purpose::STANDARD.decode(request).unwrap()).unwrap();
 
   let detected = detect_bip322_psbt(&psbt).expect("not a BIP-322 signing request");
-  let challenge =
-    Address::from_script(&detected.message_challenge, bitcoin::Network::Bitcoin).unwrap();
+  let challenge = Address::from_script(&detected.message_challenge, Network::Bitcoin).unwrap();
 
   println!(
     "cosigner: signing message {:?} for address {challenge}",
-    String::from_utf8_lossy(&detected.message)
+    detected.message
   );
 
   sign_bip322_psbt_input(&mut psbt, &PrivateKey::from_wif(wif).unwrap(), 0).unwrap();
@@ -38,20 +37,16 @@ fn cosigner_sign(request: &str, wif: &str) -> String {
 }
 
 fn main() {
-  let address = Address::from_str(ADDRESS).unwrap().assume_checked();
+  let address: Address = Address::from_str(ADDRESS)
+    .unwrap()
+    .require_network(Network::Bitcoin)
+    .unwrap();
   let witness_script = ScriptBuf::from_hex(WITNESS_SCRIPT).unwrap();
 
-  let request = general_purpose::STANDARD.encode(
-    create_bip322_psbt(
-      &address,
-      MESSAGE,
-      Some(&witness_script),
-      &[],
-      LockParams::default(),
-    )
-    .unwrap()
-    .serialize(),
-  );
+  // Single-input message-signing front door: sets PSBT field 0x09 so wallets
+  // and signers know this is a BIP-322 message request, not a spend.
+  let psbt = create_bip322_psbt(&address, MESSAGE, Some(&witness_script)).unwrap();
+  let request = general_purpose::STANDARD.encode(psbt.serialize());
 
   // Cosigners sign each on their own copy of the request.
   let partials = COSIGNER_KEYS
@@ -59,7 +54,7 @@ fn main() {
     .map(|wif| cosigner_sign(&request, wif))
     .collect::<Vec<String>>();
 
-  // merge the partial signatures and finalize.
+  // Merge the partial signatures and finalize into a typed Proof.
   let mut combined = None::<Psbt>;
   for partial in &partials {
     let psbt = Psbt::deserialize(&general_purpose::STANDARD.decode(partial).unwrap()).unwrap();
@@ -69,9 +64,9 @@ fn main() {
     }
   }
 
-  let signature = finalize_bip322_psbt(combined.unwrap()).unwrap();
-  println!("signature: {signature}");
+  let proof: Proof = finalize_bip322_psbt(combined.unwrap()).unwrap();
+  println!("signature: {proof}");
 
-  assert!(verify_full_encoded(ADDRESS, MESSAGE, &signature).is_valid());
+  assert!(verify_full_encoded(&address, MESSAGE, &proof.to_string()).is_valid());
   println!("verified");
 }

@@ -1,7 +1,7 @@
 use super::*;
 
-/// Signs input.
-pub(super) fn sign_input(
+/// Signs a single input of a BIP-322 `to_sign` PSBT.
+pub(crate) fn sign_input(
   to_sign: &mut Psbt,
   prevouts: &[TxOut],
   private_keys: &[PrivateKey],
@@ -41,6 +41,14 @@ pub(super) fn sign_input(
     )?
   } else if spk.is_p2sh() {
     match witness_script {
+      Some(ws) if ws.is_p2wpkh() && *spk == ScriptBuf::new_p2sh(&ws.script_hash()) => {
+        create_message_signature_p2sh_p2wpkh(
+          to_sign,
+          single_key(private_keys)?,
+          &prevouts[input_index],
+          input_index,
+        )?
+      }
       Some(ws) => {
         let p2wsh_redeem = ScriptBuf::new_p2wsh(&ws.wscript_hash());
 
@@ -92,7 +100,7 @@ pub(super) fn sign_input(
 }
 
 /// Sign for native P2WPKH inputs.
-pub fn create_message_signature_p2wpkh(
+pub(crate) fn create_message_signature_p2wpkh(
   to_sign: &Psbt,
   private_key: &PrivateKey,
   prevout: &TxOut,
@@ -127,7 +135,7 @@ pub fn create_message_signature_p2wpkh(
 
 /// Sign for P2SH-wrapped P2WPKH inputs, setting `final_script_sig` on
 /// `to_sign` and returning the witness.
-pub fn create_message_signature_p2sh_p2wpkh(
+pub(crate) fn create_message_signature_p2sh_p2wpkh(
   to_sign: &mut Psbt,
   private_key: &PrivateKey,
   prevout: &TxOut,
@@ -200,7 +208,7 @@ fn sign_p2wpkh_witness(
 }
 
 /// Sign for taproot inputs
-pub fn create_message_signature_taproot(
+pub(crate) fn create_message_signature_taproot(
   to_sign: &Psbt,
   private_key: &PrivateKey,
   prevouts: &[TxOut],
@@ -269,7 +277,7 @@ pub fn create_message_signature_taproot(
 }
 
 /// Sign for native P2WSH multisig inputs.
-pub fn create_message_signature_p2wsh(
+pub(crate) fn create_message_signature_p2wsh(
   to_sign: &Psbt,
   private_keys: &[PrivateKey],
   witness_script: &ScriptBuf,
@@ -295,7 +303,7 @@ pub fn create_message_signature_p2wsh(
 
 /// Sign for P2SH-wrapped P2WSH multisig inputs, setting `final_script_sig` on
 /// `to_sign` and returning the witness.
-pub fn create_message_signature_p2sh_p2wsh(
+pub(crate) fn create_message_signature_p2sh_p2wsh(
   to_sign: &mut Psbt,
   private_keys: &[PrivateKey],
   witness_script: &ScriptBuf,
@@ -358,7 +366,7 @@ fn sign_p2wsh_witness(
 
 /// Sign for bare P2SH multisig inputs, setting `final_script_sig` on `to_sign`
 /// and returning an empty witness.
-pub fn create_message_signature_p2sh_multisig(
+pub(crate) fn create_message_signature_p2sh_multisig(
   to_sign: &mut Psbt,
   private_keys: &[PrivateKey],
   redeem_script: &ScriptBuf,
@@ -407,7 +415,7 @@ pub fn create_message_signature_p2sh_multisig(
 
 /// Sign for P2PKH inputs, setting `final_script_sig` on `to_sign` and
 /// returning an empty witness.
-pub fn create_message_signature_p2pkh(
+pub(crate) fn create_message_signature_p2pkh(
   to_sign: &mut Psbt,
   private_key: &PrivateKey,
   prevout: &TxOut,

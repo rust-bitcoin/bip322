@@ -2,14 +2,8 @@ use super::*;
 
 #[derive(Debug, Snafu)]
 #[snafu(context(suffix(false)), visibility(pub))]
+#[non_exhaustive]
 pub enum Error {
-  #[snafu(display("Failed to parse address `{address}`"))]
-  AddressParse {
-    source: bitcoin::address::ParseError,
-    address: String,
-  },
-  #[snafu(display("Failed to parse private key"))]
-  PrivateKeyParse { source: bitcoin::key::FromWifError },
   #[snafu(display("Unsupported address `{address}`"))]
   UnsupportedAddress { address: String },
   #[snafu(display(
@@ -27,8 +21,6 @@ pub enum Error {
     source: base64::DecodeError,
     signature: String,
   },
-  #[snafu(display("Transaction encode error"))]
-  TransactionEncode { source: bitcoin::io::Error },
   #[snafu(display("Transaction extract error"))]
   TransactionExtract {
     #[snafu(source(from(bitcoin::psbt::ExtractTxError, Box::new)))]
@@ -54,8 +46,6 @@ pub enum Error {
   },
   #[snafu(display("Witness empty"))]
   WitnessEmpty,
-  #[snafu(display("Encode witness error"))]
-  WitnessEncoding { source: bitcoin::io::Error },
   #[snafu(display("Signature of wrong length `{length}`"))]
   SignatureLength {
     length: usize,
@@ -69,7 +59,7 @@ pub enum Error {
   SigHashTypeInvalid {
     source: bitcoin::sighash::InvalidSighashTypeError,
   },
-  #[snafu(display("Non-standard sighash type: {source}"))]
+  #[snafu(display("Non-standard sighash type"))]
   SigHashTypeNonStandard {
     source: bitcoin::sighash::NonStandardSighashTypeError,
   },
@@ -97,13 +87,9 @@ pub enum Error {
   UncompressedPublicKey {
     source: bitcoin::key::UncompressedPublicKeyError,
   },
-  #[snafu(display("Failed to parse witness script"))]
-  WitnessScriptParse {
-    source: bitcoin::hex::HexToBytesError,
-  },
   #[snafu(display("Invalid BIP-137 recovery flag `{flag}`"))]
   InvalidRecoveryFlag { flag: u8 },
-  #[snafu(display("Invalid legacy signature: {source}"))]
+  #[snafu(display("Invalid legacy signature"))]
   LegacyRecover {
     source: bitcoin::sign_message::MessageSignatureError,
   },
@@ -119,4 +105,6 @@ pub enum Error {
   CodeSeparator,
   #[snafu(display("Encoding has trailing bytes after the decoded value"))]
   TrailingBytes,
+  #[snafu(display("Proof exceeds local resource limits"))]
+  ResourceLimit,
 }

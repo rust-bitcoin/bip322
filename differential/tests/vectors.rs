@@ -66,7 +66,7 @@ struct ErrorVector {
   expected_result: String,
 }
 
-fn verify_by_prefix(address: &str, message: &str, signature: &str) -> Verification {
+fn verify_by_prefix(address: &Address, message: &str, signature: &str) -> Verification {
   if signature.starts_with(FULL_SIGNATURE_PREFIX) {
     verify_full_encoded(address, message, signature)
   } else if signature.starts_with(POF_SIGNATURE_PREFIX) {
@@ -123,7 +123,11 @@ fn basic_vectors_vs_bitcoinkernel() {
   let mut valid_checked = 0usize;
   for entry in &vectors.simple {
     for sig in &entry.bip322_signatures {
-      let verdict = verify_simple_encoded(&entry.address, &entry.message, sig);
+      let verdict = verify_simple_encoded(
+        &Address::from_str(&entry.address).unwrap().assume_checked(),
+        &entry.message,
+        sig,
+      );
       let (tx, prevouts) = decode_for_kernel(&entry.address, &entry.message, sig)
         .expect("basic simple vector should decode");
       let kernel = assert_differential(&verdict, &tx, &prevouts, true, "basic simple vector");
@@ -140,7 +144,8 @@ fn basic_vectors_vs_bitcoinkernel() {
   }
 
   for entry in &vectors.valid {
-    let verdict = verify_by_prefix(&entry.address, &entry.message, &entry.signature);
+    let addr = Address::from_str(&entry.address).unwrap().assume_checked();
+    let verdict = verify_by_prefix(&addr, &entry.message, &entry.signature);
     let (tx, prevouts) = decode_for_kernel(&entry.address, &entry.message, &entry.signature)
       .unwrap_or_else(|| panic!("basic valid vector `{}` should decode", entry.description));
     let kernel = assert_differential(&verdict, &tx, &prevouts, true, &entry.description);
@@ -155,7 +160,8 @@ fn basic_vectors_vs_bitcoinkernel() {
 
   let mut error_kernel_checked = 0usize;
   for entry in &vectors.error {
-    let verdict = verify_by_prefix(&entry.address, &entry.message, &entry.signature);
+    let addr = Address::from_str(&entry.address).unwrap().assume_checked();
+    let verdict = verify_by_prefix(&addr, &entry.message, &entry.signature);
     assert!(
       !verdict.is_valid(),
       "basic error vector `{}` was falsely accepted: {verdict:?}",
@@ -192,7 +198,11 @@ fn generated_valid_vectors_vs_bitcoinkernel() {
 
   for entry in &vectors.simple {
     for sig in &entry.bip322_signatures {
-      let verdict = verify_simple_encoded(&entry.address, &entry.message, sig);
+      let verdict = verify_simple_encoded(
+        &Address::from_str(&entry.address).unwrap().assume_checked(),
+        &entry.message,
+        sig,
+      );
       let (tx, prevouts) = decode_for_kernel(&entry.address, &entry.message, sig)
         .expect("generated simple vector should decode");
       let kernel = assert_differential(&verdict, &tx, &prevouts, true, "generated simple vector");
@@ -210,7 +220,11 @@ fn generated_valid_vectors_vs_bitcoinkernel() {
 
   for entry in &vectors.full {
     for sig in &entry.bip322_signatures {
-      let verdict = verify_full_encoded(&entry.address, &entry.message, sig);
+      let verdict = verify_full_encoded(
+        &Address::from_str(&entry.address).unwrap().assume_checked(),
+        &entry.message,
+        sig,
+      );
       let (tx, prevouts) = decode_for_kernel(&entry.address, &entry.message, sig)
         .unwrap_or_else(|| panic!("generated full vector `{}` should decode", entry.kind));
       let kernel = assert_differential(&verdict, &tx, &prevouts, true, &entry.kind);
@@ -225,7 +239,11 @@ fn generated_valid_vectors_vs_bitcoinkernel() {
 
   for entry in &vectors.proof_of_funds {
     for sig in &entry.bip322_signatures {
-      let verdict = verify_pof_encoded(&entry.address, &entry.message, sig);
+      let verdict = verify_pof_encoded(
+        &Address::from_str(&entry.address).unwrap().assume_checked(),
+        &entry.message,
+        sig,
+      );
       let (tx, prevouts) = decode_for_kernel(&entry.address, &entry.message, sig)
         .expect("generated PoF vector should decode");
       let kernel = assert_differential(&verdict, &tx, &prevouts, true, "generated PoF vector");
@@ -256,7 +274,8 @@ fn generated_negative_vectors_vs_bitcoinkernel() {
   let mut strict_only_rejected = 0usize;
 
   for entry in &vectors.error {
-    let verdict = verify_by_prefix(&entry.address, &entry.message, &entry.signature);
+    let addr = Address::from_str(&entry.address).unwrap().assume_checked();
+    let verdict = verify_by_prefix(&addr, &entry.message, &entry.signature);
     assert!(
       !verdict.is_valid(),
       "negative vector `{}` was falsely accepted: {verdict:?}",

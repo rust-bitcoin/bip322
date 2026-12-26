@@ -632,14 +632,14 @@ proptest! {
     trailing in prop::collection::vec(any::<u8>(), 1..=16),
   ) {
     let target = SpendTarget::from_seed(spend_type, seed);
-    let addr_str = target.address.to_string();
+
 
     // 1. Full proof with trailing bytes
     let valid_tx = build_valid_full(&target, &message, locks);
     let mut full_bytes = encode::serialize(&valid_tx);
     full_bytes.extend_from_slice(&trailing);
     let full_enc = format!("{FULL_SIGNATURE_PREFIX}{}", general_purpose::STANDARD.encode(&full_bytes));
-    let v_full = verify_full_encoded(&addr_str, &message, &full_enc);
+    let v_full = verify_full_encoded(&target.address, &message, &full_enc);
     prop_assert!(v_full.is_invalid(), "full proof with trailing bytes should be Invalid, got {v_full:?}");
 
     // 2. Simple proof with trailing bytes (when native segwit)
@@ -648,7 +648,7 @@ proptest! {
       let mut smp_bytes = encode::serialize(&valid_witness);
       smp_bytes.extend_from_slice(&trailing);
       let smp_enc = format!("{SIMPLE_SIGNATURE_PREFIX}{}", general_purpose::STANDARD.encode(&smp_bytes));
-      let v_smp = verify_simple_encoded(&addr_str, &message, &smp_enc);
+      let v_smp = verify_simple_encoded(&target.address, &message, &smp_enc);
       prop_assert!(v_smp.is_invalid(), "simple proof with trailing bytes should be Invalid, got {v_smp:?}");
     }
 
@@ -658,7 +658,7 @@ proptest! {
     let mut pof_bytes = pof.psbt.serialize();
     pof_bytes.extend_from_slice(&trailing);
     let pof_enc = format!("{POF_SIGNATURE_PREFIX}{}", general_purpose::STANDARD.encode(&pof_bytes));
-    let v_pof = verify_pof_encoded(&addr_str, &message, &pof_enc);
+    let v_pof = verify_pof_encoded(&target.address, &message, &pof_enc);
     prop_assert!(v_pof.is_invalid(), "PoF proof with trailing bytes should be Invalid, got {v_pof:?}");
   }
 

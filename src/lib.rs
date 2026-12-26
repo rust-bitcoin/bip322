@@ -12,7 +12,7 @@ use {
     script::{Instruction, PushBytes, PushBytesBuf},
     secp256k1::{self, schnorr::Signature, Message, Secp256k1, XOnlyPublicKey},
     sighash::{self, SighashCache, TapSighashType},
-    sign_message::{signed_msg_hash, MessageSignature},
+    sign_message::MessageSignature,
     transaction::Version,
     Address, Amount, EcdsaSighashType, OutPoint, PrivateKey, PublicKey, Script, ScriptBuf,
     Sequence, Transaction, TxIn, TxOut, Witness,
@@ -24,16 +24,20 @@ use {
 mod error;
 mod limits;
 mod message;
+mod proof;
 mod psbt;
 mod script;
 mod sign;
 mod transaction;
 mod verify;
 
+pub mod compat;
+
 pub use {
   error::Error,
   limits::{MAX_POF_DECODED_SIZE, MAX_PROOF_INPUTS},
   message::*,
+  proof::{Proof, Variant},
   psbt::*,
   sign::*,
   verify::*,

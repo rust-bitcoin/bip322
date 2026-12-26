@@ -1,20 +1,28 @@
 # BIP-322
 
 Implements
-[BIP-322](https://github.com/bitcoin/bips/blob/master/bip-0322.mediawiki),
-generic message signing and verification.
+[BIP-322](https://github.com/bitcoin/bips/blob/master/bip-0322.mediawiki) (v2.2.0),
+generic message signing and verification, plus BIP-137 legacy signatures and
+BIP-174 PSBT signing roles.
 
-## Types of Signatures 
+## Types of Signatures
 
-The simple format supports native `P2TR`, `P2WPKH` and `P2WSH` addresses. The
-full and proof-of-funds formats support all of those plus `P2SH-P2WPKH`,
-`P2SH-P2WSH`, `P2SH` CHECKMULTISIG and `P2PKH`. Feedback through issues or
-PRs on the interface design and security is welcome and encouraged.
+| Variant | `Proof` variant | Address types | Canonical prefix | Format |
+| --- | --- | --- | --- | --- |
+| Simple | `Proof::Simple` | `P2WPKH`, `P2WSH`, `P2TR` | `smp` | consensus `Witness`, base64 |
+| Full | `Proof::Full` | all (`P2WPKH`, `P2WSH`, `P2TR`, `P2SH-P2WPKH`, `P2SH-P2WSH`, `P2SH`, `P2PKH`) | `ful` | `to_sign` transaction, base64 |
+| Full (Proof of Funds) | `Proof::ProofOfFunds` | all | `pof` | finalized `Psbt`, base64 |
+| Legacy (BIP-137) | `Proof::Legacy` | `P2PKH` | none | 65-byte recoverable signature, base64 |
 
-- [x] simple
-- [x] full 
-- [x] full (proof-of-funds)
-- [x] legacy (BIP-137)
+Strict verifiers (`verify_simple`, `verify_full`, `verify_legacy`, and their
+`*_encoded` forms) enforce BIP-322 v2.2.0 and do not fall back to wallet-specific
+formats.
+
+Simple and full proofs, legacy signatures, and their `*_encoded` verifiers
+accept arbitrary byte messages (`impl AsRef<[u8]>`) — BIP-322 messages are not
+restricted to UTF-8. PSBT creation and proof-of-funds signing take `&str`
+messages because PSBT field `0x09` (`PSBT_GLOBAL_GENERIC_SIGNED_MESSAGE`) is
+specified as UTF-8.
 
 Only the dedicated script templates can return `Verification::Valid`. Scripts
 evaluated by the miniscript interpreter fallback return
@@ -30,21 +38,90 @@ are not supported by the PSBT creator, signer, or finalizer roles. Taproot
 script-path PSBT signing and finalization are not supported; only key-path
 spends are.
 
+## Proof and Variant
+
+`Proof` and `Variant` handle encoding, prefixes, and verification dispatch:
+
+```rust
+use bip322::{sign_full, Proof, Variant};
+use bitcoin::{Address, PrivateKey};
+use std::str::FromStr;
+
+let address = Address::from_str("bc1q9vza2e8x573nczrlzms0wvx3gsqjx7vavgkx0l")?
+  .require_network(bitcoin::Network::Bitcoin)
+  .map_err(|_| "wrong network")?;
+let key = PrivateKey::from_wif("L3VFeEujGtevx9w18HD1fhRbCH67Az2dpCymeRE1SoPK6XQtaN2k")?;
+let message = "Hello World";
+
+let proof = Proof::from(sign_full(&address, message, &[key], None)?);
+let encoded: String = proof.to_string(); // "ful..."
+
+let parsed: Proof = encoded.parse()?;
+assert_eq!(parsed.variant(), Variant::Full);
+let verdict = parsed.verify(&address, message);
+verdict.into_result()?; // Ok(LockParams) only on Valid; never conflates Inconclusive
+```
+
+- `verify_encoded(&address, message, signature)` auto-detects `smp`/`ful`/`pof`
+  prefixes and unprefixed legacy, full, proof-of-funds, or simple payloads and
+  returns `(Option<Variant>, Verification)`.
+- All verifiers return `Verification` (`Valid { time, age }`, `Inconclusive`, or
+  `Invalid(Error)`). Use `is_valid()` to fail closed, or `into_result()?` to
+  convert to a `Result<LockParams, VerifyError>` that distinguishes
+  `Inconclusive` from `Invalid`.
+- Verifiers take `&Address` and messages as `impl AsRef<[u8]>`, so binary files
+  can be verified directly from encoded strings.
+
+## PSBT Signing Roles (BIP-174)
+
+- `create_bip322_psbt(&address, message, witness_script)` builds a single-input
+  message-signing PSBT with field `0x09` set — pass this to PSBT signers or
+  wallets so they can show message-signing UX.
+- `create_bip322_psbt_with_options` supports additional proof inputs (proof of
+  funds) and timelocks via `SignOptions`.
+- `sign_bip322_psbt_input` signs an input in-process; `detect_bip322_psbt`
+  extracts `(message, message_challenge)` and always returns UTF-8 `message`.
+- `finalize_bip322_psbt` returns a `Proof` (`Proof::Full` for one input,
+  `Proof::ProofOfFunds` for multiple). It also accepts inputs already finalized
+  by an external wallet (e.g. Xverse `signPsbt` or Bitcoin Core), as long as they
+  have no unmerged partial signatures.
+
+## Non-Standard Wallet Compatibility (`compat`)
+
+Strict verifiers stay spec-compliant. The opt-in `bip322::compat` module handles
+common non-standard wallet outputs:
+
+- **Xverse P2SH-P2WPKH simple witness:** Xverse `signMessage` with
+  `protocol: "BIP322"` on a `3...` (`P2SH-P2WPKH`) address emits a bare 2-item
+  witness `[sig, pubkey]` without the redeem script in `scriptSig`.
+  `compat::upgrade_p2sh_simple_to_full` (or `_encoded`) converts it into a
+  spec-compliant `Proof::Full`, and `compat::verify_p2sh_simple(_encoded)`
+  verifies it directly.
+- **BIP-137 SegWit ECDSA:** Xverse's default `signMessage` (and Electrum or
+  `protocol: "ECDSA"`) emits BIP-137 signatures with header flags `35..=38`
+  (`P2SH-P2WPKH`) or `39..=42` (`P2WPKH`). `compat::verify_bip137(_encoded)`
+  verifies flags `27..=42` on their matching address types.
+- **`compat::verify_encoded`:** deterministic auto-detection across all of the
+  above (explicit `smp`/`ful`/`pof` prefixes still verify strictly).
+
 ## Proof of Funds
 
 Offline proof-of-funds verification checks cryptographic validity against the
 UTXO data embedded in the PSBT. Callers must independently confirm on-chain
 that every proven outpoint (`unsigned_tx.input[1..]`) exists, is unspent, and
-matches the claimed `scriptPubKey` and `value`.
+matches the claimed `scriptPubKey` and `value`. UIs should label `Variant::ProofOfFunds`
+results as "signatures valid — UTXOs not checked on-chain" unless they have
+checked the UTXO set.
 
 ## Network
 
 A BIP-322 proof binds the `scriptPubKey`, not the network. The same proof can
 therefore verify for equivalent mainnet, testnet, or signet `scriptPubKey`s.
 
-The encoded APIs parse addresses with `Address::from_str(..).assume_checked()`
-and do not compare the WIF network with the address network. Callers that
-require a particular network must enforce that policy themselves.
+Verifiers take `&Address` and do not check its network. Callers that require a
+particular network must enforce it when parsing, e.g.
+`Address::from_str(s)?.require_network(network)?` (or
+`address.is_valid_for_network(network)`).
 
 ## Limits
 
@@ -54,6 +131,11 @@ consensus-derived. Encoded proof-of-funds packets are limited to
 `Verification::Inconclusive`. Witnesses over the local item limit are `Invalid`
 for v0 addresses and `Inconclusive` for v1 and later, where upgradeable rules
 may apply.
+
+`Proof::from_base64` parses without an address context and returns
+`Err(Error::ResourceLimit)` for payloads that exceed local resource limits;
+use `verify_encoded` / `verify_*_encoded` when you need address-specific
+`Inconclusive` verdicts for over-limit witnesses.
 
 ## Test Vectors
 
@@ -66,9 +148,7 @@ may apply.
 By default, Taproot Schnorr signing is deterministic (`no_aux_rand`) so builds
 remain dependency-minimal and WASM-friendly. Enable the optional `rand` feature
 to supply fresh OS-seeded BIP-340 auxiliary randomness in `sign_*` and
-`sign_bip322_psbt_input` for side-channel defense in depth. Calling
-`create_message_signature_taproot` with `aux_rand: None` remains deterministic
-even when `rand` is enabled.
+`sign_bip322_psbt_input` for side-channel defense in depth.
 
 ## MSRV
 
