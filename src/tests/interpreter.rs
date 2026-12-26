@@ -64,7 +64,7 @@ fn interpreter_inexpressible_script_is_inconclusive() {
   psbt.inputs[0].final_script_witness = Some(witness);
 
   assert!(matches!(
-    verify_full(&address, "msg", psbt.extract_tx().unwrap()),
+    verify_full(&address, "msg", &psbt.extract_tx().unwrap()),
     Verification::Inconclusive
   ));
 }
@@ -93,7 +93,7 @@ fn interpreter_p2wsh_single_key_is_inconclusive() {
   tx.input[0].witness = witness;
 
   assert!(matches!(
-    verify_full(&address, "foo", tx),
+    verify_full(&address, "foo", &tx),
     Verification::Inconclusive
   ));
 }
@@ -124,7 +124,7 @@ fn interpreter_p2wsh_unsatisfied_rejected() {
   witness.push(witness_script.as_bytes());
   tx.input[0].witness = witness;
 
-  let result = verify_full(&address, "foo", tx);
+  let result = verify_full(&address, "foo", &tx);
 
   assert!(
     matches!(
@@ -160,7 +160,7 @@ fn interpreter_p2wsh_hashlock_is_inconclusive() {
   psbt.inputs[0].final_script_witness = Some(witness);
 
   assert!(matches!(
-    verify_full(&address, "foo", psbt.extract_tx().unwrap()),
+    verify_full(&address, "foo", &psbt.extract_tx().unwrap()),
     Verification::Inconclusive
   ));
 }
@@ -188,7 +188,7 @@ fn interpreter_rejects_non_sighash_all() {
   tx.input[0].witness = witness;
 
   assert!(matches!(
-    verify_full(&address, "foo", tx),
+    verify_full(&address, "foo", &tx),
     Verification::Invalid(Error::SigHashTypeUnsupported { .. })
   ));
 }
@@ -233,7 +233,7 @@ fn interpreter_rejects_high_s() {
   tx.input[0].witness = witness;
 
   assert!(matches!(
-    verify_full(&address, "foo", tx),
+    verify_full(&address, "foo", &tx),
     Verification::Invalid(Error::SignatureInvalid { .. })
   ));
 }
@@ -264,7 +264,7 @@ fn interpreter_cltv_satisfied_is_inconclusive() {
   tx.input[0].witness = witness;
 
   assert!(matches!(
-    verify_full(&address, "foo", tx),
+    verify_full(&address, "foo", &tx),
     Verification::Inconclusive
   ));
 }
@@ -293,7 +293,7 @@ fn interpreter_cltv_final_sequence_rejected() {
   tx.input[0].witness = witness;
 
   assert!(matches!(
-    verify_full(&address, "foo", tx),
+    verify_full(&address, "foo", &tx),
     Verification::Invalid(Error::ScriptNotSatisfied)
   ));
 }
@@ -323,7 +323,7 @@ fn interpreter_cltv_unsatisfied_rejected() {
   tx.input[0].witness = witness;
 
   assert!(matches!(
-    verify_full(&address, "foo", tx),
+    verify_full(&address, "foo", &tx),
     Verification::Invalid(Error::ScriptNotSatisfied)
   ));
 }
@@ -352,7 +352,7 @@ fn interpreter_csv_satisfied_is_inconclusive() {
   tx.input[0].witness = witness;
 
   assert!(matches!(
-    verify_full(&address, "foo", tx),
+    verify_full(&address, "foo", &tx),
     Verification::Inconclusive
   ));
 }
@@ -393,7 +393,7 @@ fn interpreter_csv_version_zero_rejected() {
   tx.input[0].witness = witness;
 
   assert!(matches!(
-    verify_full(&address, "foo", tx),
+    verify_full(&address, "foo", &tx),
     Verification::Invalid(Error::ScriptNotSatisfied)
   ));
 }
@@ -423,7 +423,7 @@ fn interpreter_csv_unsatisfied_rejected() {
   tx.input[0].witness = witness;
 
   assert!(matches!(
-    verify_full(&address, "foo", tx),
+    verify_full(&address, "foo", &tx),
     Verification::Invalid(Error::ScriptNotSatisfied)
   ));
 }
@@ -444,7 +444,7 @@ fn interpreter_tapscript_cltv_final_sequence_rejected() {
   };
   let (address, tx) = p2tr_timelock_spend(&tapscript, &private_key, final_sequence, Version(2));
   assert!(matches!(
-    verify_full(&address, "foo", tx),
+    verify_full(&address, "foo", &tx),
     Verification::Invalid(Error::ScriptNotSatisfied)
   ));
 
@@ -454,7 +454,7 @@ fn interpreter_tapscript_cltv_final_sequence_rejected() {
   };
   let (address, tx) = p2tr_timelock_spend(&tapscript, &private_key, satisfied, Version(2));
   assert!(matches!(
-    verify_full(&address, "foo", tx),
+    verify_full(&address, "foo", &tx),
     Verification::Inconclusive
   ));
 }
@@ -475,13 +475,13 @@ fn interpreter_tapscript_csv_version_zero_rejected() {
   };
   let (address, tx) = p2tr_timelock_spend(&tapscript, &private_key, locks, Version(0));
   assert!(matches!(
-    verify_full(&address, "foo", tx),
+    verify_full(&address, "foo", &tx),
     Verification::Invalid(Error::ScriptNotSatisfied)
   ));
 
   let (address, tx) = p2tr_timelock_spend(&tapscript, &private_key, locks, Version(2));
   assert!(matches!(
-    verify_full(&address, "foo", tx),
+    verify_full(&address, "foo", &tx),
     Verification::Inconclusive
   ));
 }
@@ -503,7 +503,7 @@ fn interpreter_tapscript_annex_timelocks_rejected() {
   let (address, mut tx) = p2tr_timelock_spend(&cltv, &private_key, final_sequence, Version(2));
   tx.input[0].witness.push([0x50]);
   assert!(matches!(
-    verify_full(&address, "foo", tx),
+    verify_full(&address, "foo", &tx),
     Verification::Invalid(Error::ScriptNotSatisfied)
   ));
 
@@ -514,7 +514,7 @@ fn interpreter_tapscript_annex_timelocks_rejected() {
   let (address, mut tx) = p2tr_timelock_spend(&cltv, &private_key, satisfied, Version(2));
   tx.input[0].witness.push([0x50]);
   assert!(matches!(
-    verify_full(&address, "foo", tx),
+    verify_full(&address, "foo", &tx),
     Verification::Inconclusive
   ));
 
@@ -529,14 +529,14 @@ fn interpreter_tapscript_annex_timelocks_rejected() {
   let (address, mut tx) = p2tr_timelock_spend(&csv, &private_key, locks, Version(0));
   tx.input[0].witness.push([0x50]);
   assert!(matches!(
-    verify_full(&address, "foo", tx),
+    verify_full(&address, "foo", &tx),
     Verification::Invalid(Error::ScriptNotSatisfied)
   ));
 
   let (address, mut tx) = p2tr_timelock_spend(&csv, &private_key, locks, Version(2));
   tx.input[0].witness.push([0x50]);
   assert!(matches!(
-    verify_full(&address, "foo", tx),
+    verify_full(&address, "foo", &tx),
     Verification::Inconclusive
   ));
 
@@ -544,7 +544,7 @@ fn interpreter_tapscript_annex_timelocks_rejected() {
   let (address, mut tx) = p2tr_timelock_spend(&csv, &private_key, locks, Version(-1));
   tx.input[0].witness.push([0x50]);
   assert!(matches!(
-    verify_full(&address, "foo", tx),
+    verify_full(&address, "foo", &tx),
     Verification::Inconclusive
   ));
 }
@@ -578,7 +578,7 @@ fn interpreter_csv_unsigned_version_comparison() {
       sighash_type: EcdsaSighashType::All,
     };
     tx.input[0].witness = Witness::from_slice(&[signature.to_vec(), witness_script.to_bytes()]);
-    verify_full(&address, "foo", tx)
+    verify_full(&address, "foo", &tx)
   };
 
   // Version 1 < 2 -> fails BIP-112 CSV.
@@ -617,13 +617,13 @@ fn interpreter_pkh_tapscript_unknown_key_vs_p2wsh_invalid_key() {
     control_block.clone(),
   ]);
   assert!(matches!(
-    verify_full(&address, "foo", tx.clone()),
+    verify_full(&address, "foo", &tx),
     Verification::Inconclusive
   ));
 
   tx.input[0].witness.push([0x50]);
   assert!(matches!(
-    verify_full(&address, "foo", tx),
+    verify_full(&address, "foo", &tx),
     Verification::Inconclusive
   ));
 
@@ -648,7 +648,7 @@ fn interpreter_pkh_tapscript_unknown_key_vs_p2wsh_invalid_key() {
   wsh_tx.input[0].witness =
     Witness::from_slice(&[sig.to_vec(), hybrid_key.to_vec(), witness_script.to_bytes()]);
   assert!(matches!(
-    verify_full(&wsh_addr, "foo", wsh_tx),
+    verify_full(&wsh_addr, "foo", &wsh_tx),
     Verification::Invalid(Error::InvalidPublicKey)
   ));
 }

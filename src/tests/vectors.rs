@@ -7,7 +7,9 @@ fn official_vectors_simple() {
   #[track_caller]
   fn case(address: &str, message: &str, signature: &str) {
     assert_valid(crate::verify::verify_simple_encoded(
-      address, message, signature,
+      &addr(address),
+      message,
+      signature,
     ));
   }
 
@@ -28,7 +30,7 @@ fn official_vectors_full() {
   // nSequence=2016.
   #[track_caller]
   fn case(address: &str, message: &str, signature: &str) {
-    let result = crate::verify::verify_full_encoded(address, message, signature);
+    let result = crate::verify::verify_full_encoded(&addr(address), message, signature);
     assert!(
       matches!(
         result,
@@ -55,7 +57,7 @@ fn official_vectors_pof() {
   // nSequence=456 on the first input.
   #[track_caller]
   fn case(address: &str, message: &str, signature: &str) {
-    let result = verify_pof_encoded(address, message, signature);
+    let result = verify_pof_encoded(&addr(address), message, signature);
     assert!(
       matches!(
         result,
@@ -97,9 +99,9 @@ fn official_vectors_rejected() {
 
   fn run(address: &str, message: &str, signature: &str, full: bool) -> Verification {
     if full {
-      crate::verify::verify_full_encoded(address, message, signature)
+      crate::verify::verify_full_encoded(&addr(address), message, signature)
     } else {
-      crate::verify::verify_simple_encoded(address, message, signature)
+      crate::verify::verify_simple_encoded(&addr(address), message, signature)
     }
   }
 
@@ -186,7 +188,7 @@ fn official_vectors_rejected() {
 fn test_official_vector_prefix() {
   // official vector with no prefix fallback
   assert_valid(crate::verify::verify_simple_encoded(
-    NO_PREFIX_ADDRESS,
+    &addr(NO_PREFIX_ADDRESS),
     NO_PREFIX_MESSAGE,
     NO_PREFIX_SIGNATURE,
   ));
@@ -194,7 +196,7 @@ fn test_official_vector_prefix() {
   // official vector with incorrect prefix type
   assert!(matches!(
     crate::verify::verify_simple_encoded(
-      INCORRECT_PREFIX_ADDRESS,
+      &addr(INCORRECT_PREFIX_ADDRESS),
       INCORRECT_PREFIX_MESSAGE,
       INCORRECT_PREFIX_SIGNATURE
     ),
@@ -203,7 +205,7 @@ fn test_official_vector_prefix() {
 
   // `foo` is not a known variant, so it fails to decode.
   assert!(matches!(
-    crate::verify::verify_simple_encoded(SEGWIT_ADDRESS, "foo", "fooAA=="),
+    crate::verify::verify_simple_encoded(&addr(SEGWIT_ADDRESS), "foo", "fooAA=="),
     Verification::Invalid(Error::SignatureDecode { .. })
   ));
 }
@@ -447,11 +449,11 @@ impl<'a> JsonParser<'a> {
 
 fn verify_by_prefix(address: &str, message: &str, signature: &str) -> Verification {
   if signature.starts_with(FULL_SIGNATURE_PREFIX) {
-    verify_full_encoded(address, message, signature)
+    verify_full_encoded(&addr(address), message, signature)
   } else if signature.starts_with(POF_SIGNATURE_PREFIX) {
-    verify_pof_encoded(address, message, signature)
+    verify_pof_encoded(&addr(address), message, signature)
   } else {
-    verify_simple_encoded(address, message, signature)
+    verify_simple_encoded(&addr(address), message, signature)
   }
 }
 
@@ -484,7 +486,7 @@ fn bip322_v2_2_basic_vectors() {
     let address = entry.get("address").as_str();
     let message = entry.get("message").as_str();
     for sig in entry.get("bip322_signatures").as_array() {
-      assert_valid(verify_simple_encoded(address, message, sig.as_str()));
+      assert_valid(verify_simple_encoded(&addr(address), message, sig.as_str()));
     }
   }
 
@@ -544,7 +546,7 @@ fn bip322_v2_2_generated_vectors() {
     let address = entry.get("address").as_str();
     let message = entry.get("message").as_str();
     for sig in entry.get("bip322_signatures").as_array() {
-      assert_valid(verify_simple_encoded(address, message, sig.as_str()));
+      assert_valid(verify_simple_encoded(&addr(address), message, sig.as_str()));
     }
   }
 
@@ -555,7 +557,7 @@ fn bip322_v2_2_generated_vectors() {
     let expected_time = LockTime::from_consensus(entry.get("lock_time").as_i64() as u32);
     let expected_age = Sequence(entry.get("sequence").as_i64() as u32);
     for sig in entry.get("bip322_signatures").as_array() {
-      let result = verify_full_encoded(address, message, sig.as_str());
+      let result = verify_full_encoded(&addr(address), message, sig.as_str());
       if matches!(kind, "p2tr-time-lock" | "p2wsh-time-lock") {
         assert!(result.is_inconclusive(), "{kind}: got {result:?}");
       } else {
@@ -577,7 +579,7 @@ fn bip322_v2_2_generated_vectors() {
     let expected_time = LockTime::from_consensus(entry.get("lock_time").as_i64() as u32);
     let expected_age = Sequence(entry.get("sequence").as_i64() as u32);
     for sig in entry.get("bip322_signatures").as_array() {
-      let result = verify_pof_encoded(address, message, sig.as_str());
+      let result = verify_pof_encoded(&addr(address), message, sig.as_str());
       assert!(
         matches!(
           result,

@@ -24,7 +24,7 @@ fn verify_p2wsh(witness_script: &ScriptBuf, witness: Witness) -> Verification {
   .unwrap()
   .unsigned_tx;
   to_sign.input[0].witness = witness;
-  verify_full(&address, "foo", to_sign)
+  verify_full(&address, "foo", &to_sign)
 }
 
 /// Verifies a full P2TR script-path proof of `tapscript` whose initial
@@ -40,7 +40,7 @@ fn verify_tapscript(tapscript: &ScriptBuf, stack: Vec<Vec<u8>>) -> Verification 
   witness.push(tapscript.as_bytes());
   witness.push(control_block);
   to_sign.input[0].witness = witness;
-  verify_full(&address, "foo", to_sign)
+  verify_full(&address, "foo", &to_sign)
 }
 
 /// A witness of `count` empty items followed by `tail`, decoded from its
@@ -104,7 +104,7 @@ fn v0_witness_items_are_limited_to_520_bytes() {
   let signature = to_sign.input[0].witness.nth(0).unwrap().to_vec();
   to_sign.input[0].witness = Witness::from_slice(&[signature, vec![2; 521]]);
   assert!(matches!(
-    verify_full(&address, "foo", to_sign),
+    verify_full(&address, "foo", &to_sign),
     Verification::Invalid(Error::InvalidWitness)
   ));
 }
@@ -163,7 +163,7 @@ fn scripts_are_limited_to_10000_bytes() {
       .push_key(&public_key)
       .into_script();
     assert_eq!(to_sign.input[0].script_sig.len(), length);
-    verify_full(&address, "foo", to_sign)
+    verify_full(&address, "foo", &to_sign)
   };
   assert!(matches!(
     verify_script_sig(10_000),
@@ -211,7 +211,7 @@ fn huge_witness_stacks_are_rejected_without_materializing() {
     witness_with_empty_items(ITEMS, &[tapscript.as_bytes(), &control_block]);
   assert!(to_sign.weight() <= bitcoin::Weight::MAX_BLOCK);
   assert!(matches!(
-    verify_full(&address, "foo", to_sign),
+    verify_full(&address, "foo", &to_sign),
     Verification::Invalid(Error::InvalidWitness)
   ));
 }
@@ -228,7 +228,7 @@ fn encoded_witnesses_reject_more_than_max_witness_items() {
     general_purpose::STANDARD.encode(&witness_bytes)
   );
   assert!(matches!(
-    verify_simple_encoded(&v0.to_string(), "foo", &simple),
+    verify_simple_encoded(&v0, "foo", &simple),
     Verification::Invalid(Error::InvalidWitness)
   ));
 
@@ -243,7 +243,7 @@ fn encoded_witnesses_reject_more_than_max_witness_items() {
     general_purpose::STANDARD.encode(&transaction_bytes)
   );
   assert!(matches!(
-    verify_full_encoded(&v0.to_string(), "foo", &full),
+    verify_full_encoded(&v0, "foo", &full),
     Verification::Invalid(Error::ToSignInvalid)
   ));
 
@@ -255,7 +255,7 @@ fn encoded_witnesses_reject_more_than_max_witness_items() {
     general_purpose::STANDARD.encode(&witness_bytes)
   );
   assert!(matches!(
-    verify_simple_encoded(&v1.to_string(), "foo", &simple),
+    verify_simple_encoded(&v1, "foo", &simple),
     Verification::Inconclusive
   ));
 
@@ -270,7 +270,7 @@ fn encoded_witnesses_reject_more_than_max_witness_items() {
     general_purpose::STANDARD.encode(&transaction_bytes)
   );
   assert!(matches!(
-    verify_full_encoded(&v1.to_string(), "foo", &full),
+    verify_full_encoded(&v1, "foo", &full),
     Verification::Inconclusive
   ));
 }
@@ -294,13 +294,13 @@ fn encoded_upgradeable_taproot_witnesses_are_inconclusive() {
     general_purpose::STANDARD.encode(&witness_bytes)
   );
   assert!(matches!(
-    verify_simple_encoded(&address.to_string(), "foo", &simple),
+    verify_simple_encoded(&address, "foo", &simple),
     Verification::Inconclusive
   ));
 
   to_sign.input[0].witness = witness;
   assert!(matches!(
-    verify_full(&address, "foo", to_sign.clone()),
+    verify_full(&address, "foo", &to_sign),
     Verification::Inconclusive
   ));
   let mut transaction_bytes = Vec::new();
@@ -310,7 +310,7 @@ fn encoded_upgradeable_taproot_witnesses_are_inconclusive() {
     general_purpose::STANDARD.encode(&transaction_bytes)
   );
   assert!(matches!(
-    verify_full_encoded(&address.to_string(), "foo", &full),
+    verify_full_encoded(&address, "foo", &full),
     Verification::Inconclusive
   ));
 }
@@ -353,7 +353,7 @@ fn encoded_unknown_leaf_version_over_the_item_limit_is_inconclusive() {
     general_purpose::STANDARD.encode(&witness_bytes)
   );
   assert!(matches!(
-    verify_simple_encoded(&address.to_string(), "foo", &simple),
+    verify_simple_encoded(&address, "foo", &simple),
     Verification::Inconclusive
   ));
 
@@ -366,7 +366,7 @@ fn encoded_unknown_leaf_version_over_the_item_limit_is_inconclusive() {
   .unsigned_tx;
   to_sign.input[0].witness = witness;
   assert!(matches!(
-    verify_full(&address, "foo", to_sign.clone()),
+    verify_full(&address, "foo", &to_sign),
     Verification::Inconclusive
   ));
   let mut transaction_bytes = Vec::new();
@@ -376,7 +376,7 @@ fn encoded_unknown_leaf_version_over_the_item_limit_is_inconclusive() {
     general_purpose::STANDARD.encode(&transaction_bytes)
   );
   assert!(matches!(
-    verify_full_encoded(&address.to_string(), "foo", &full),
+    verify_full_encoded(&address, "foo", &full),
     Verification::Inconclusive
   ));
 }
@@ -394,7 +394,7 @@ fn encoded_unknown_v1_witnesses_are_inconclusive() {
     general_purpose::STANDARD.encode(&witness_bytes)
   );
   assert!(matches!(
-    verify_simple_encoded(&address.to_string(), "foo", &simple),
+    verify_simple_encoded(&address, "foo", &simple),
     Verification::Inconclusive
   ));
 
@@ -413,7 +413,7 @@ fn encoded_unknown_v1_witnesses_are_inconclusive() {
     general_purpose::STANDARD.encode(&transaction_bytes)
   );
   assert!(matches!(
-    verify_full_encoded(&address.to_string(), "foo", &full),
+    verify_full_encoded(&address, "foo", &full),
     Verification::Inconclusive
   ));
 }
@@ -434,7 +434,7 @@ fn encoded_p2sh_witnesses_over_the_item_limit_are_inconclusive() {
   // Simple proofs are restricted to native segwit, so this is rejected
   // before the witness is decoded.
   assert!(matches!(
-    verify_simple_encoded(&address.to_string(), "foo", &simple),
+    verify_simple_encoded(&address, "foo", &simple),
     Verification::Invalid(Error::SimpleFormatUnsupported { .. })
   ));
 
@@ -455,7 +455,7 @@ fn encoded_p2sh_witnesses_over_the_item_limit_are_inconclusive() {
   // The nested script version is unknown before decoding, so over the local
   // item limit the safe verdict is inconclusive.
   assert!(matches!(
-    verify_full_encoded(&address.to_string(), "foo", &full),
+    verify_full_encoded(&address, "foo", &full),
     Verification::Inconclusive
   ));
 }
@@ -472,7 +472,7 @@ fn encoded_psbt_non_witness_utxo_over_the_item_limit_is_inconclusive() {
     general_purpose::STANDARD.encode(psbt.serialize())
   );
   assert!(matches!(
-    verify_pof_encoded(&address.to_string(), POF_P2TR_MESSAGE, &encoded),
+    verify_pof_encoded(&address, POF_P2TR_MESSAGE, &encoded),
     Verification::Inconclusive
   ));
 }
@@ -508,7 +508,7 @@ fn witness_item_limit_boundaries_are_inclusive() {
     general_purpose::STANDARD.encode(&bytes)
   );
   assert!(matches!(
-    verify_simple_encoded(&address.to_string(), "foo", &encoded),
+    verify_simple_encoded(&address, "foo", &encoded),
     Verification::Inconclusive
   ));
 
@@ -547,7 +547,7 @@ fn future_witness_versions_stay_inconclusive_over_the_item_limit() {
     general_purpose::STANDARD.encode(&witness_bytes)
   );
   assert!(matches!(
-    verify_simple_encoded(&address.to_string(), "foo", &simple),
+    verify_simple_encoded(&address, "foo", &simple),
     Verification::Inconclusive
   ));
 
@@ -566,7 +566,7 @@ fn future_witness_versions_stay_inconclusive_over_the_item_limit() {
     general_purpose::STANDARD.encode(&transaction_bytes)
   );
   assert!(matches!(
-    verify_full_encoded(&address.to_string(), "foo", &full),
+    verify_full_encoded(&address, "foo", &full),
     Verification::Inconclusive
   ));
 }
@@ -584,7 +584,7 @@ fn psbt_final_witnesses_stay_inconclusive_over_the_item_limit() {
     general_purpose::STANDARD.encode(psbt.serialize())
   );
   assert!(matches!(
-    verify_pof_encoded(&address.to_string(), POF_P2TR_MESSAGE, &encoded),
+    verify_pof_encoded(&address, POF_P2TR_MESSAGE, &encoded),
     Verification::Inconclusive
   ));
 }
@@ -608,7 +608,7 @@ fn p2sh_stack_is_limited_to_1000_items_of_520_bytes() {
       })
       .push_slice(push_bytes(redeem_script.as_bytes()))
       .into_script();
-    verify_full(&address, "foo", to_sign)
+    verify_full(&address, "foo", &to_sign)
   };
 
   // The redeem script itself is the last of the scriptSig's stack items.
@@ -744,7 +744,7 @@ fn sigops_cost_limit_boundary_and_weighting() {
       psbt.inputs[last].final_script_witness = Some(Witness::from_slice(&[ws.as_bytes()]));
     }
 
-    verify_pof(&address, "foo", psbt)
+    verify_pof(&address, "foo", &psbt)
   };
 
   // 5 * 15_920 + 5 * 20 * 4 = 80_000 (with P2TR challenge: +0 => 80_000, allowed).

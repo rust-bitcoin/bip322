@@ -8,7 +8,7 @@ fn sign_psbt_rejects_mismatched_key() {
   fn case(address: &str, key: &str) {
     let address = Address::from_str(address).unwrap().assume_checked();
 
-    let mut psbt = create_bip322_psbt(&address, "foo", None, &[], LockParams::default()).unwrap();
+    let mut psbt = create_bip322_psbt(&address, "foo", None).unwrap();
 
     let result = sign_bip322_psbt_input(&mut psbt, &PrivateKey::from_wif(key).unwrap(), 0);
 
@@ -34,8 +34,6 @@ fn sign_psbt_rejects_script_not_matching_challenge() {
     &address,
     P2WSH_2OF2_MESSAGE,
     Some(&ScriptBuf::from_hex(P2WSH_2OF2_WITNESS_SCRIPT).unwrap()),
-    &[],
-    LockParams::default(),
   )
   .unwrap();
 
@@ -64,8 +62,6 @@ fn sign_psbt_rejects_script_layout_not_matching_challenge() {
     &address,
     "foo",
     Some(&ScriptBuf::from_hex(P2SH_MULTISIG_2OF2_REDEEM_SCRIPT).unwrap()),
-    &[],
-    LockParams::default(),
   )
   .unwrap();
 
@@ -89,8 +85,6 @@ fn sign_psbt_rejects_script_layout_not_matching_challenge() {
     &address,
     P2WSH_2OF2_MESSAGE,
     Some(&ScriptBuf::from_hex(P2WSH_2OF2_WITNESS_SCRIPT).unwrap()),
-    &[],
-    LockParams::default(),
   )
   .unwrap();
 
@@ -111,7 +105,7 @@ fn sign_psbt_rejects_script_layout_not_matching_challenge() {
     .assume_checked();
   let witness_script = ScriptBuf::from_hex(P2WSH_2OF2_WITNESS_SCRIPT).unwrap();
   let p2wsh = ScriptBuf::new_p2wsh(&witness_script.wscript_hash());
-  let mut psbt = create_bip322_psbt(&other_p2sh, "foo", None, &[], LockParams::default()).unwrap();
+  let mut psbt = create_bip322_psbt(&other_p2sh, "foo", None).unwrap();
   psbt.inputs[0].witness_script = Some(witness_script);
   psbt.inputs[0].redeem_script = Some(p2wsh);
   assert!(matches!(
@@ -141,11 +135,11 @@ fn sign_psbt_p2sh_p2wpkh_checks_prepopulated_redeem_script() {
     ScriptBuf::new_p2wpkh(&private_key.public_key(&secp).wpubkey_hash().unwrap());
   let wrong_redeem = ScriptBuf::new_p2wpkh(&other_key.public_key(&secp).wpubkey_hash().unwrap());
 
-  let mut psbt = create_bip322_psbt(&address, "foo", None, &[], LockParams::default()).unwrap();
+  let mut psbt = create_bip322_psbt(&address, "foo", None).unwrap();
   psbt.inputs[0].redeem_script = Some(matching_redeem);
   assert!(sign_bip322_psbt_input(&mut psbt, &private_key, 0).is_ok());
 
-  let mut bad = create_bip322_psbt(&address, "foo", None, &[], LockParams::default()).unwrap();
+  let mut bad = create_bip322_psbt(&address, "foo", None).unwrap();
   bad.inputs[0].redeem_script = Some(wrong_redeem);
   assert!(matches!(
     sign_bip322_psbt_input(&mut bad, &private_key, 0),
@@ -187,8 +181,6 @@ fn sign_psbt_rejects_unknown_signer() {
     &address,
     P2WSH_2OF2_MESSAGE,
     Some(&ScriptBuf::from_hex(P2WSH_2OF2_WITNESS_SCRIPT).unwrap()),
-    &[],
-    LockParams::default(),
   )
   .unwrap();
 
@@ -212,8 +204,6 @@ fn finalize_psbt_rejects_missing_signatures() {
     &address,
     P2WSH_2OF2_MESSAGE,
     Some(&ScriptBuf::from_hex(P2WSH_2OF2_WITNESS_SCRIPT).unwrap()),
-    &[],
-    LockParams::default(),
   )
   .unwrap();
 
@@ -245,18 +235,11 @@ fn finalize_psbt_accepts_duplicate_key_in_one_of_two_multisig() {
     .push_opcode(opcodes::all::OP_CHECKMULTISIG)
     .into_script();
   let address = Address::p2wsh(&witness_script, bitcoin::Network::Bitcoin);
-  let mut psbt = create_bip322_psbt(
-    &address,
-    "foo",
-    Some(&witness_script),
-    &[],
-    LockParams::default(),
-  )
-  .unwrap();
+  let mut psbt = create_bip322_psbt(&address, "foo", Some(&witness_script)).unwrap();
   sign_bip322_psbt_input(&mut psbt, &private_key, 0).unwrap();
 
-  let encoded = finalize_bip322_psbt(psbt).unwrap();
-  assert_valid(verify_full_encoded(&address.to_string(), "foo", &encoded));
+  let encoded = finalize_bip322_psbt(psbt).unwrap().to_string();
+  assert_valid(verify_full_encoded(&address, "foo", &encoded));
 }
 
 #[test]
@@ -269,8 +252,6 @@ fn finalize_psbt_rejects_multisig_script_not_matching_challenge() {
     &address,
     P2WSH_2OF2_MESSAGE,
     Some(&ScriptBuf::from_hex(P2WSH_2OF2_WITNESS_SCRIPT).unwrap()),
-    &[],
-    LockParams::default(),
   )
   .unwrap();
 
@@ -307,8 +288,6 @@ fn finalize_psbt_rejects_script_layout_not_matching_challenge() {
     &address,
     P2WSH_2OF2_MESSAGE,
     Some(&ScriptBuf::from_hex(P2WSH_2OF2_WITNESS_SCRIPT).unwrap()),
-    &[],
-    LockParams::default(),
   )
   .unwrap();
 
@@ -339,7 +318,7 @@ fn finalize_psbt_rejects_script_layout_not_matching_challenge() {
 fn sign_psbt_rejects_out_of_range_input() {
   let address = Address::from_str(SEGWIT_ADDRESS).unwrap().assume_checked();
 
-  let mut psbt = create_bip322_psbt(&address, "foo", None, &[], LockParams::default()).unwrap();
+  let mut psbt = create_bip322_psbt(&address, "foo", None).unwrap();
 
   assert!(matches!(
     sign_bip322_psbt_input(
@@ -354,12 +333,14 @@ fn sign_psbt_rejects_out_of_range_input() {
 #[test]
 fn sign_psbt_rejects_excessive_input_count() {
   let address = Address::from_str(SEGWIT_ADDRESS).unwrap().assume_checked();
-  let mut psbt = create_bip322_psbt(
+  let mut psbt = create_bip322_psbt_with_options(
     &address,
     "foo",
-    None,
     &[pof_p2tr_proof_input()],
-    LockParams::default(),
+    SignOptions {
+      witness_script: None,
+      locks: LockParams::default(),
+    },
   )
   .unwrap();
 
@@ -384,7 +365,7 @@ fn sign_psbt_rejects_excessive_input_count() {
 fn finalize_psbt_rejects_unsigned_single_sig() {
   let address = Address::from_str(SEGWIT_ADDRESS).unwrap().assume_checked();
 
-  let psbt = create_bip322_psbt(&address, "foo", None, &[], LockParams::default()).unwrap();
+  let psbt = create_bip322_psbt(&address, "foo", None).unwrap();
 
   assert!(matches!(
     finalize_bip322_psbt(psbt),
@@ -400,7 +381,7 @@ fn finalize_psbt_derives_missing_p2sh_p2wpkh_redeem_script() {
   let address = Address::from_str(NESTED_SEGWIT_ADDRESS)
     .unwrap()
     .assume_checked();
-  let mut psbt = create_bip322_psbt(&address, "foo", None, &[], LockParams::default()).unwrap();
+  let mut psbt = create_bip322_psbt(&address, "foo", None).unwrap();
   sign_bip322_psbt_input(
     &mut psbt,
     &PrivateKey::from_wif(NESTED_SEGWIT_WIF_PRIVATE_KEY).unwrap(),
@@ -409,8 +390,12 @@ fn finalize_psbt_derives_missing_p2sh_p2wpkh_redeem_script() {
   .unwrap();
   psbt.inputs[0].redeem_script = None;
 
-  let encoded = finalize_bip322_psbt(psbt).unwrap();
-  assert_valid(verify_full_encoded(NESTED_SEGWIT_ADDRESS, "foo", &encoded));
+  let encoded = finalize_bip322_psbt(psbt).unwrap().to_string();
+  assert_valid(verify_full_encoded(
+    &addr(NESTED_SEGWIT_ADDRESS),
+    "foo",
+    &encoded,
+  ));
 }
 
 #[test]
@@ -421,7 +406,7 @@ fn finalize_psbt_rejects_mismatched_derived_p2sh_p2wpkh() {
   let address = Address::from_str(NESTED_SEGWIT_ADDRESS)
     .unwrap()
     .assume_checked();
-  let mut psbt = create_bip322_psbt(&address, "foo", None, &[], LockParams::default()).unwrap();
+  let mut psbt = create_bip322_psbt(&address, "foo", None).unwrap();
   psbt.inputs[0].partial_sigs.insert(
     stranger.public_key(&secp),
     bitcoin::ecdsa::Signature {
@@ -442,8 +427,6 @@ fn finalize_psbt_rejects_mismatched_derived_p2sh_p2wpkh() {
     &address,
     "foo",
     Some(&ScriptBuf::from_hex(P2SH_MULTISIG_2OF2_REDEEM_SCRIPT).unwrap()),
-    &[],
-    LockParams::default(),
   )
   .unwrap();
   sign_bip322_psbt_input(
@@ -465,7 +448,7 @@ fn finalize_psbt_rejects_mismatched_derived_p2sh_p2wpkh() {
 fn finalize_psbt_rejects_mismatched_partial_sig_key() {
   let address = Address::from_str(SEGWIT_ADDRESS).unwrap().assume_checked();
 
-  let mut psbt = create_bip322_psbt(&address, "foo", None, &[], LockParams::default()).unwrap();
+  let mut psbt = create_bip322_psbt(&address, "foo", None).unwrap();
 
   // a signature from a key that does not satisfy the challenge
   let secp = Secp256k1::new();
@@ -489,7 +472,7 @@ fn finalize_psbt_rejects_mismatched_partial_sig_key() {
 fn finalize_psbt_rejects_extra_partial_sigs() {
   let address = Address::from_str(SEGWIT_ADDRESS).unwrap().assume_checked();
 
-  let mut psbt = create_bip322_psbt(&address, "foo", None, &[], LockParams::default()).unwrap();
+  let mut psbt = create_bip322_psbt(&address, "foo", None).unwrap();
 
   sign_bip322_psbt_input(
     &mut psbt,
@@ -528,8 +511,6 @@ fn finalize_psbt_rejects_unrelated_multisig_sig_with_conflicting_sighash() {
     &address,
     P2WSH_2OF2_MESSAGE,
     Some(&ScriptBuf::from_hex(P2WSH_2OF2_WITNESS_SCRIPT).unwrap()),
-    &[],
-    LockParams::default(),
   )
   .unwrap();
   psbt.inputs[0].sighash_type = Some(EcdsaSighashType::All.into());
@@ -557,7 +538,7 @@ fn finalize_psbt_rejects_unrelated_multisig_sig_with_conflicting_sighash() {
 fn finalize_psbt_rejects_tap_key_sig_on_non_p2tr_challenge() {
   let address = Address::from_str(SEGWIT_ADDRESS).unwrap().assume_checked();
 
-  let mut psbt = create_bip322_psbt(&address, "foo", None, &[], LockParams::default()).unwrap();
+  let mut psbt = create_bip322_psbt(&address, "foo", None).unwrap();
 
   let secp = Secp256k1::new();
   let key_pair =
@@ -584,9 +565,7 @@ fn create_psbt_rejects_witness_script_for_single_sig() {
       create_bip322_psbt(
         &address,
         "foo",
-        Some(&ScriptBuf::from_hex(P2WSH_2OF2_WITNESS_SCRIPT).unwrap()),
-        &[],
-        LockParams::default(),
+        Some(&ScriptBuf::from_hex(P2WSH_2OF2_WITNESS_SCRIPT).unwrap())
       ),
       Err(Error::InvalidWitness)
     ));
@@ -607,9 +586,7 @@ fn create_psbt_rejects_unknown_p2sh_script() {
     create_bip322_psbt(
       &address,
       "foo",
-      Some(&ScriptBuf::from_hex(P2WSH_2OF2_WITNESS_SCRIPT).unwrap()),
-      &[],
-      LockParams::default(),
+      Some(&ScriptBuf::from_hex(P2WSH_2OF2_WITNESS_SCRIPT).unwrap())
     ),
     Err(Error::WitnessScriptMismatch)
   ));
@@ -621,12 +598,14 @@ fn sign_psbt_rejects_mismatched_non_witness_utxo() {
     .unwrap()
     .assume_checked();
 
-  let mut psbt = create_bip322_psbt(
+  let mut psbt = create_bip322_psbt_with_options(
     &address,
     POF_P2TR_MESSAGE,
-    None,
     &[pof_p2tr_proof_input()],
-    LockParams::default(),
+    SignOptions {
+      witness_script: None,
+      locks: LockParams::default(),
+    },
   )
   .unwrap();
 
@@ -648,7 +627,7 @@ fn sign_psbt_rejects_mismatched_non_witness_utxo() {
 fn sign_psbt_rejects_uncompressed_key_for_segwit() {
   let address = Address::from_str(SEGWIT_ADDRESS).unwrap().assume_checked();
 
-  let mut psbt = create_bip322_psbt(&address, "foo", None, &[], LockParams::default()).unwrap();
+  let mut psbt = create_bip322_psbt(&address, "foo", None).unwrap();
 
   assert!(matches!(
     sign_bip322_psbt_input(
@@ -663,27 +642,27 @@ fn sign_psbt_rejects_uncompressed_key_for_segwit() {
 #[test]
 fn psbt_message_sighash_and_finalizer_rules_are_enforced() {
   let address = Address::from_str(SEGWIT_ADDRESS).unwrap().assume_checked();
+  // Non-UTF-8 messages are rejected at the type level on PSBT creation APIs
+  // (`message: &str`), while `sign_full` and `verify_full` support raw bytes.
+  let binary_message = [0xff, 0x00, 0xfe];
+  let tx = sign_full(&address, binary_message, &[pk(WIF_PRIVATE_KEY)], None).unwrap();
+  assert_valid(verify_full(&address, binary_message, &tx));
+
+  // A manually crafted non-UTF-8 0x09 field is rejected on verification.
+  let mut non_utf8_psbt = create_bip322_psbt(&address, "foo", None).unwrap();
+  non_utf8_psbt
+    .unknown
+    .insert(signed_message_key(), vec![0xff]);
   assert!(matches!(
-    create_bip322_psbt(&address, [0xff], None, &[], LockParams::default()),
-    Err(Error::MessageNotUtf8)
-  ));
-  assert!(matches!(
-    sign_pof(
-      &address,
-      [0xff],
-      &[PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap()],
-      None,
-      &[pof_p2tr_proof_input()],
-      LockParams::default(),
-    ),
-    Err(Error::MessageNotUtf8)
+    verify_pof(&address, "foo", &non_utf8_psbt),
+    Verification::Invalid(Error::MessageNotUtf8)
   ));
 
-  let mut psbt = create_bip322_psbt(&address, "foo", None, &[], LockParams::default()).unwrap();
+  let mut psbt = create_bip322_psbt(&address, "foo", None).unwrap();
   psbt.unknown.insert(signed_message_key(), vec![0xff]);
   assert!(detect_bip322_psbt(&psbt).is_none());
 
-  let mut psbt = create_bip322_psbt(&address, "foo", None, &[], LockParams::default()).unwrap();
+  let mut psbt = create_bip322_psbt(&address, "foo", None).unwrap();
   psbt.inputs[0].sighash_type = Some(EcdsaSighashType::None.into());
   assert!(sign_bip322_psbt_input(
     &mut psbt,
@@ -693,7 +672,7 @@ fn psbt_message_sighash_and_finalizer_rules_are_enforced() {
   .is_err());
 
   let legacy = Address::from_str(LEGACY_ADDRESS).unwrap().assume_checked();
-  let mut psbt = create_bip322_psbt(&legacy, "foo", None, &[], LockParams::default()).unwrap();
+  let mut psbt = create_bip322_psbt(&legacy, "foo", None).unwrap();
   psbt.inputs[0].witness_utxo = psbt.inputs[0]
     .non_witness_utxo
     .as_ref()
@@ -711,7 +690,7 @@ fn psbt_message_sighash_and_finalizer_rules_are_enforced() {
 #[test]
 fn finalize_psbt_accepts_default_tap_key_sig_without_declared_sighash() {
   let address = Address::from_str(TAPROOT_ADDRESS).unwrap().assume_checked();
-  let mut psbt = create_bip322_psbt(&address, "foo", None, &[], LockParams::default()).unwrap();
+  let mut psbt = create_bip322_psbt(&address, "foo", None).unwrap();
   psbt.inputs[0].sighash_type = Some(TapSighashType::Default.into());
   sign_bip322_psbt_input(
     &mut psbt,
@@ -722,8 +701,8 @@ fn finalize_psbt_accepts_default_tap_key_sig_without_declared_sighash() {
   psbt.inputs[0].sighash_type = None;
   assert_eq!(psbt.inputs[0].tap_key_sig.unwrap().to_vec().len(), 64);
 
-  let encoded = finalize_bip322_psbt(psbt).unwrap();
-  assert_valid(verify_full_encoded(TAPROOT_ADDRESS, "foo", &encoded));
+  let encoded = finalize_bip322_psbt(psbt).unwrap().to_string();
+  assert_valid(verify_full_encoded(&addr(TAPROOT_ADDRESS), "foo", &encoded));
 }
 
 #[test]
@@ -733,7 +712,7 @@ fn finalize_psbt_rejects_taproot_sighash_type_mismatches() {
     (TapSighashType::Default, TapSighashType::All),
   ] {
     let address = Address::from_str(TAPROOT_ADDRESS).unwrap().assume_checked();
-    let mut psbt = create_bip322_psbt(&address, "foo", None, &[], LockParams::default()).unwrap();
+    let mut psbt = create_bip322_psbt(&address, "foo", None).unwrap();
     psbt.inputs[0].sighash_type = Some(signed.into());
     sign_bip322_psbt_input(
       &mut psbt,
@@ -755,12 +734,14 @@ fn taproot_psbt_default_sighash_and_finalizer_cleanup() {
   let address = Address::from_str(POF_P2TR_ADDRESS)
     .unwrap()
     .assume_checked();
-  let mut psbt = create_bip322_psbt(
+  let mut psbt = create_bip322_psbt_with_options(
     &address,
     POF_P2TR_MESSAGE,
-    None,
     &[pof_p2tr_proof_input()],
-    LockParams::default(),
+    SignOptions {
+      witness_script: None,
+      locks: LockParams::default(),
+    },
   )
   .unwrap();
   psbt.inputs[0].sighash_type = Some(TapSighashType::Default.into());
@@ -843,7 +824,7 @@ fn taproot_psbt_default_sighash_and_finalizer_cleanup() {
     input.tap_merkle_root = Some(bitcoin::taproot::TapNodeHash::from_byte_array([0; 32]));
   }
 
-  let encoded = finalize_bip322_psbt(psbt).unwrap();
+  let encoded = finalize_bip322_psbt(psbt).unwrap().to_string();
   let bytes = general_purpose::STANDARD
     .decode(&encoded[POF_SIGNATURE_PREFIX.len()..])
     .unwrap();
@@ -867,13 +848,13 @@ fn taproot_psbt_default_sighash_and_finalizer_cleanup() {
     assert!(input.hash256_preimages.is_empty());
   }
   assert!(!finalized.unknown.is_empty());
-  assert_valid(verify_pof(&address, POF_P2TR_MESSAGE, finalized));
+  assert_valid(verify_pof(&address, POF_P2TR_MESSAGE, &finalized));
 }
 
 #[test]
 fn detection_requires_consistent_challenge_utxo_data() {
   let address = Address::from_str(LEGACY_ADDRESS).unwrap().assume_checked();
-  let build = || create_bip322_psbt(&address, "foo", None, &[], LockParams::default()).unwrap();
+  let build = || create_bip322_psbt(&address, "foo", None).unwrap();
 
   // A legacy challenge carries only the previous transaction.
   let psbt = build();
@@ -916,7 +897,7 @@ fn psbt_roles_reject_unsupported_sighash_types() {
     (SEGWIT_ADDRESS, EcdsaSighashType::None.into()),
   ] {
     let address = Address::from_str(address).unwrap().assume_checked();
-    let mut psbt = create_bip322_psbt(&address, "foo", None, &[], LockParams::default()).unwrap();
+    let mut psbt = create_bip322_psbt(&address, "foo", None).unwrap();
     psbt.inputs[0].sighash_type = Some(sighash_type);
     let result = sign_bip322_psbt_input(&mut psbt, &private_key, 0);
     assert!(
@@ -927,7 +908,7 @@ fn psbt_roles_reject_unsupported_sighash_types() {
 
   // A partial signature whose sighash type differs from the declared one.
   let address = Address::from_str(SEGWIT_ADDRESS).unwrap().assume_checked();
-  let mut psbt = create_bip322_psbt(&address, "foo", None, &[], LockParams::default()).unwrap();
+  let mut psbt = create_bip322_psbt(&address, "foo", None).unwrap();
   sign_bip322_psbt_input(&mut psbt, &private_key, 0).unwrap();
   let (public_key, signature) = psbt.inputs[0].partial_sigs.pop_first().unwrap();
   psbt.inputs[0].partial_sigs.insert(

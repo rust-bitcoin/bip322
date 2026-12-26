@@ -24,7 +24,7 @@ fn codeseparator_spend_is_invalid() {
   let to_sign = psbt.extract_tx().unwrap();
 
   assert!(matches!(
-    verify_full(&address, "msg", to_sign.clone()),
+    verify_full(&address, "msg", &to_sign),
     Verification::Invalid(Error::CodeSeparator)
   ));
 
@@ -32,7 +32,7 @@ fn codeseparator_spend_is_invalid() {
   let mut unknown_version = to_sign;
   unknown_version.version = Version(3);
   assert!(matches!(
-    verify_full(&address, "msg", unknown_version),
+    verify_full(&address, "msg", &unknown_version),
     Verification::Invalid(Error::CodeSeparator)
   ));
 
@@ -50,7 +50,7 @@ fn codeseparator_spend_is_invalid() {
     .into_script();
 
   assert!(matches!(
-    verify_full(&address, "msg", to_sign),
+    verify_full(&address, "msg", &to_sign),
     Verification::Invalid(Error::CodeSeparator)
   ));
 
@@ -95,14 +95,14 @@ fn codeseparator_spend_is_invalid() {
   to_sign.input[0].witness = witness;
 
   assert!(matches!(
-    verify_full(&address, "msg", to_sign.clone()),
+    verify_full(&address, "msg", &to_sign),
     Verification::Invalid(Error::CodeSeparator)
   ));
 
   // An annex does not hide the tapscript from the required-rule scan.
   to_sign.input[0].witness.push([0x50]);
   assert!(matches!(
-    verify_full(&address, "msg", to_sign),
+    verify_full(&address, "msg", &to_sign),
     Verification::Invalid(Error::CodeSeparator)
   ));
 }
@@ -115,17 +115,16 @@ fn codeseparator_in_script_sig_is_invalid() {
     "foo",
     &[PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap()],
     None,
-    LockParams::default(),
   )
   .unwrap();
-  assert_valid(verify_full(&address, "foo", to_sign.clone()));
+  assert_valid(verify_full(&address, "foo", &to_sign));
 
   let mut script_sig = vec![opcodes::all::OP_CODESEPARATOR.to_u8()];
   script_sig.extend_from_slice(to_sign.input[0].script_sig.as_bytes());
   to_sign.input[0].script_sig = ScriptBuf::from_bytes(script_sig);
 
   assert!(matches!(
-    verify_full(&address, "foo", to_sign),
+    verify_full(&address, "foo", &to_sign),
     Verification::Invalid(Error::CodeSeparator)
   ));
 }
@@ -152,7 +151,7 @@ fn codeseparator_byte_in_pushed_data_is_not_an_opcode() {
   psbt.inputs[0].final_script_witness = Some(witness);
 
   assert!(matches!(
-    verify_full(&address, "msg", psbt.extract_tx().unwrap()),
+    verify_full(&address, "msg", &psbt.extract_tx().unwrap()),
     Verification::Inconclusive
   ));
 }

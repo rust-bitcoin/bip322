@@ -2,12 +2,8 @@
 //! BIP-322 "full (proof of funds)" variant.
 
 use {
-  base64::{engine::general_purpose, Engine},
-  bip322::{
-    sign_pof_encoded, verify_pof_encoded, LockParams, ProofInput, Verification,
-    POF_SIGNATURE_PREFIX,
-  },
-  bitcoin::{psbt::Psbt, Address, Amount, OutPoint, PrivateKey, TxOut},
+  bip322::{sign_pof, verify_pof_encoded, Proof, Variant},
+  bitcoin::{Address, Amount, Network, OutPoint, PrivateKey, TxOut},
   std::str::FromStr,
 };
 
@@ -16,7 +12,10 @@ const WIF_PRIVATE_KEY: &str = "L3VFeEujGtevx9w18HD1fhRbCH67Az2dpCymeRE1SoPK6XQta
 const MESSAGE: &str = "I control these coins; (50, 000sat) and (125,000sat)";
 
 fn main() {
-  let address = Address::from_str(ADDRESS).unwrap().assume_checked();
+  let address: Address = Address::from_str(ADDRESS)
+    .unwrap()
+    .require_network(Network::Bitcoin)
+    .unwrap();
   let private_key = PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap();
 
   let utxos = [
@@ -32,51 +31,42 @@ fn main() {
 
   let inputs = utxos
     .iter()
-    .map(|(outpoint, sats)| ProofInput {
+    .map(|(outpoint, sats)| bip322::ProofInput {
       outpoint: OutPoint::from_str(outpoint).unwrap(),
       prevout: TxOut {
         value: Amount::from_sat(*sats),
         script_pubkey: address.script_pubkey(),
       },
-      // Would only needed for legacy (non-segwit) inputs
+      // Only needed for legacy (non-segwit) inputs
       prev_tx: None,
       private_keys: vec![private_key],
       witness_script: None,
     })
-    .collect::<Vec<ProofInput>>();
+    .collect::<Vec<_>>();
 
-  let signature = sign_pof_encoded(
-    ADDRESS,
-    MESSAGE,
-    &[WIF_PRIVATE_KEY],
-    None,
-    &inputs,
-    LockParams::default(),
-  )
-  .unwrap();
+  // sign_pof returns the finalized PSBT (also kept intact as the proof packet).
+  let psbt = sign_pof(&address, MESSAGE, &[private_key], None, &inputs).unwrap();
+  let proof = Proof::from(psbt);
+  println!("signature: {proof}");
 
-  println!("signature: {signature}");
+  if proof.variant() != Variant::ProofOfFunds || !proof.verify(&address, MESSAGE).is_valid() {
+    panic!("proof of funds verification failed");
+  }
 
-  match verify_pof_encoded(ADDRESS, MESSAGE, &signature) {
-    Verification::Valid { .. } => {
-      // A verifier only has the proof, so it reads the claimed amounts from
-      // the decoded PSBT. Input 0 is the message challenge; the rest are the
-      // proven UTXOs, each carrying a witness_utxo since they are segwit.
-      let proof = signature.strip_prefix(POF_SIGNATURE_PREFIX).unwrap();
-      let psbt = Psbt::deserialize(&general_purpose::STANDARD.decode(proof).unwrap()).unwrap();
+  // Or verify straight from the encoded string without manual prefix handling.
+  assert!(verify_pof_encoded(&address, MESSAGE, &proof.to_string()).is_valid());
 
-      let claimed = &psbt.inputs[1..];
-      let total = claimed
-        .iter()
-        .map(|input| input.witness_utxo.as_ref().unwrap().value)
-        .sum::<Amount>();
+  // Inspect the proven UTXOs directly from the typed Proof — no base64 or prefix work.
+  if let Proof::ProofOfFunds(psbt) = &proof {
+    let claimed = &psbt.inputs[1..];
+    let total = claimed
+      .iter()
+      .map(|input| input.witness_utxo.as_ref().unwrap().value)
+      .sum::<Amount>();
 
-      println!(
-        "valid: signer controls {} UTXOs worth {total}, pending UTXO set lookup",
-        claimed.len()
-      );
-    }
-    Verification::Inconclusive => panic!("verifier could not interpret a script"),
-    Verification::Invalid(error) => panic!("invalid proof: {error}"),
+    println!(
+      "valid signatures: signer claims {} UTXOs worth {total} — check each outpoint against the UTXO set on-chain before trusting this!",
+      claimed.len()
+    );
   }
 }

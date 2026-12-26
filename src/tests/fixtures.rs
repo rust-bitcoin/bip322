@@ -6,6 +6,16 @@ pub(crate) fn assert_valid(result: Verification) {
   assert!(result.is_valid(), "got {result:?}");
 }
 
+/// Parses an address string (assuming network checked by test setup).
+pub(crate) fn addr(s: &str) -> Address {
+  Address::from_str(s).unwrap().assume_checked()
+}
+
+/// Parses a WIF private key.
+pub(crate) fn pk(wif: &str) -> PrivateKey {
+  PrivateKey::from_wif(wif).unwrap()
+}
+
 pub(crate) const WIF_PRIVATE_KEY: &str = "L3VFeEujGtevx9w18HD1fhRbCH67Az2dpCymeRE1SoPK6XQtaN2k";
 
 pub(crate) const SEGWIT_ADDRESS: &str = "bc1q9vza2e8x573nczrlzms0wvx3gsqjx7vavgkx0l";
@@ -113,7 +123,6 @@ pub(crate) fn full_p2wpkh_to_sign() -> (Address, Transaction) {
     "foo",
     &[PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap()],
     None,
-    LockParams::default(),
   )
   .unwrap();
 
@@ -162,7 +171,6 @@ pub(crate) fn pof_with_p2wpkh_challenge(proof_inputs: &[ProofInput]) -> (Address
     &[PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap()],
     None,
     proof_inputs,
-    LockParams::default(),
   )
   .unwrap();
 
@@ -195,12 +203,14 @@ pub(crate) fn pof_with_bare_proof_input(script_pubkey: ScriptBuf) -> (Address, P
     witness_script: None,
   };
 
-  let mut psbt = create_bip322_psbt(
+  let mut psbt = create_bip322_psbt_with_options(
     &address,
     POF_P2TR_MESSAGE,
-    None,
     &[proof_input],
-    LockParams::default(),
+    SignOptions {
+      witness_script: None,
+      locks: LockParams::default(),
+    },
   )
   .unwrap();
   let challenge = psbt.inputs[0].witness_utxo.clone().unwrap();
