@@ -91,6 +91,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/differential/target
     steps:
       - name: "Checkout repo"
         uses: actions/checkout@v4
