@@ -19,14 +19,14 @@ const PSBT_IN_FINAL_SCRIPTWITNESS: u8 = 0x08;
 /// The input and output counts of a PSBT's unsigned transaction, which are
 /// also the numbers of input and output maps rust-bitcoin allocates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PsbtShape {
-  pub(crate) inputs: usize,
-  pub(crate) outputs: usize,
+pub struct PsbtShape {
+  pub inputs: usize,
+  pub outputs: usize,
 }
 
 /// The result of a preflight check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Check<T> {
+pub enum Check<T> {
   /// The value is structurally valid.
   Valid(T),
   /// The value is structurally malformed.
@@ -42,26 +42,26 @@ enum PreflightError {
 }
 
 /// Checks a consensus-encoded witness.
-#[cfg(test)]
-pub(crate) fn witness(bytes: &[u8]) -> bool {
+#[cfg(any(test, feature = "fuzzing"))]
+pub fn witness(bytes: &[u8]) -> bool {
   matches!(witness_with_limit(bytes, None), Check::Valid(()))
 }
 
 /// Checks a consensus-encoded witness with at most `max_items` items when
 /// `max_items` is set.
-pub(crate) fn witness_with_limit(bytes: &[u8], max_items: Option<usize>) -> Check<()> {
+pub fn witness_with_limit(bytes: &[u8], max_items: Option<usize>) -> Check<()> {
   check(Cursor::new(bytes).witness(max_items))
 }
 
 /// Checks a consensus-encoded transaction.
-#[cfg(test)]
-pub(crate) fn transaction(bytes: &[u8]) -> bool {
+#[cfg(any(test, feature = "fuzzing"))]
+pub fn transaction(bytes: &[u8]) -> bool {
   matches!(transaction_with_limit(bytes, None), Check::Valid(()))
 }
 
 /// Checks a consensus-encoded transaction with at most `max_items` items per
 /// witness when `max_items` is set.
-pub(crate) fn transaction_with_limit(bytes: &[u8], max_items: Option<usize>) -> Check<()> {
+pub fn transaction_with_limit(bytes: &[u8], max_items: Option<usize>) -> Check<()> {
   check(Cursor::new(bytes).transaction(max_items))
 }
 
@@ -76,7 +76,7 @@ fn check(result: Result<(), PreflightError>) -> Check<()> {
 /// Checks a PSBT and returns the shape of its unsigned transaction. Witness
 /// item counts are bounded; `OverLimit` reports a PSBT whose final witness or
 /// previous transaction may be upgradeable but exceeds the limit.
-pub(crate) fn psbt(bytes: &[u8]) -> Check<PsbtShape> {
+pub fn psbt(bytes: &[u8]) -> Check<PsbtShape> {
   match psbt_inner(bytes) {
     Ok(shape) => Check::Valid(shape),
     Err(PreflightError::Malformed) => Check::Malformed,

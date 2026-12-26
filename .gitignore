@@ -1,2 +1,5 @@
 **/target
 differential/Cargo.lock
+fuzz/Cargo.lock
+fuzz/artifacts
+fuzz/corpus
