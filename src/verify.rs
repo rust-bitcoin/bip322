@@ -220,15 +220,41 @@ pub fn verify(
   verify_auto(address, message, signature, false)
 }
 
+/// Variant detected from an explicit BIP-322 prefix or Base64 PSBT magic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrefixedVariant {
+  Simple,
+  Full,
+  ProofOfFunds,
+}
+
+impl PrefixedVariant {
+  pub(crate) const fn into_variant(self) -> Variant {
+    match self {
+      PrefixedVariant::Simple => Variant::Simple,
+      PrefixedVariant::Full => Variant::Full,
+      PrefixedVariant::ProofOfFunds => Variant::ProofOfFunds,
+    }
+  }
+}
+
+/// Variant detected structurally from decoded unprefixed non-PSBT bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UnprefixedVariant {
+  Simple,
+  Full,
+  Legacy,
+}
+
 /// Detects an explicit BIP-322 variant prefix (`smp`, `ful`, `pof`) or
 /// unprefixed Base64 PSBT magic (`psbt\xff`).
-pub(crate) fn prefixed_or_pof_variant(encoded: &str) -> Option<Variant> {
+pub(crate) fn prefixed_or_pof_variant(encoded: &str) -> Option<PrefixedVariant> {
   if encoded.starts_with(SIMPLE_SIGNATURE_PREFIX) {
-    Some(Variant::Simple)
+    Some(PrefixedVariant::Simple)
   } else if encoded.starts_with(FULL_SIGNATURE_PREFIX) {
-    Some(Variant::Full)
+    Some(PrefixedVariant::Full)
   } else if encoded.starts_with(POF_SIGNATURE_PREFIX) || has_base64_psbt_magic(encoded) {
-    Some(Variant::ProofOfFunds)
+    Some(PrefixedVariant::ProofOfFunds)
   } else {
     None
   }
@@ -239,16 +265,16 @@ pub(crate) fn prefixed_or_pof_variant(encoded: &str) -> Option<Variant> {
 /// Exact consensus witnesses take precedence over Legacy/Full so a valid
 /// unprefixed simple witness can never be misclassified if its bytes also
 /// happen to parse as a 65-byte BIP-137 header or a non-segwit transaction.
-pub(crate) fn classify_unprefixed(bytes: &[u8]) -> Variant {
+pub(crate) fn classify_unprefixed(bytes: &[u8]) -> UnprefixedVariant {
   if !preflight::is_exact_witness(bytes) {
     if bytes.len() == 65 && (27..=42).contains(&bytes[0]) {
-      return Variant::Legacy;
+      return UnprefixedVariant::Legacy;
     }
     if preflight::is_exact_non_empty_transaction(bytes) {
-      return Variant::Full;
+      return UnprefixedVariant::Full;
     }
   }
-  Variant::Simple
+  UnprefixedVariant::Simple
 }
 
 /// Shared auto-detection path for [`verify`] (`compat = false`) and
@@ -261,12 +287,11 @@ pub(crate) fn verify_auto(
 ) -> (Variant, Verification) {
   if let Some(variant) = prefixed_or_pof_variant(signature) {
     let verdict = match variant {
-      Variant::Simple => verify_simple(address, message, signature),
-      Variant::Full => verify_full(address, message, signature),
-      Variant::ProofOfFunds => verify_pof(address, message, signature),
-      Variant::Legacy => verify_legacy(address, message, signature),
+      PrefixedVariant::Simple => verify_simple(address, message, signature),
+      PrefixedVariant::Full => verify_full(address, message, signature),
+      PrefixedVariant::ProofOfFunds => verify_pof(address, message, signature),
     };
-    return (variant, verdict);
+    return (variant.into_variant(), verdict);
   }
 
   if signature.len() > MAX_ENCODED_SIZE {
@@ -291,7 +316,7 @@ pub(crate) fn verify_auto(
   }
 
   match classify_unprefixed(&bytes) {
-    Variant::Legacy => {
+    UnprefixedVariant::Legacy => {
       let verdict = if compat {
         crate::compat::verify_bip137_bytes(address, message, &bytes)
       } else {
@@ -299,7 +324,7 @@ pub(crate) fn verify_auto(
       };
       (Variant::Legacy, verdict)
     }
-    Variant::Full => {
+    UnprefixedVariant::Full => {
       let verdict = match decode_tx_bytes(address, &bytes, signature) {
         Ok(Some(to_sign)) => verify_transaction(address, message, &to_sign),
         Ok(None) => Verification::Inconclusive,
@@ -307,15 +332,7 @@ pub(crate) fn verify_auto(
       };
       (Variant::Full, verdict)
     }
-    Variant::ProofOfFunds => {
-      let verdict = match decode_psbt_bytes(&bytes) {
-        Ok(Some(psbt)) => verify_psbt(address, message, &psbt),
-        Ok(None) => Verification::Inconclusive,
-        Err(error) => Verification::Invalid(error),
-      };
-      (Variant::ProofOfFunds, verdict)
-    }
-    Variant::Simple => {
+    UnprefixedVariant::Simple => {
       if compat && address.script_pubkey().is_p2sh() {
         return (
           Variant::Simple,

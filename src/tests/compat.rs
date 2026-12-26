@@ -400,6 +400,16 @@ fn compat_bip137_and_p2sh_edge_cases() {
     Verification::Invalid(Error::SignatureDecode { .. })
   ));
 
+  // Oversized typed 2-item witness with a matching compressed pubkey fails weight validation.
+  let matching_pubkey = nested_key.public_key(&Secp256k1::new()).to_bytes();
+  let mut oversized_witness = Witness::new();
+  oversized_witness.push(vec![0u8; MAX_ENCODING_SIZE]);
+  oversized_witness.push(matching_pubkey);
+  assert!(matches!(
+    compat::upgrade_p2sh_simple_witness_to_full(&nested_p2sh, "oversized", &oversized_witness),
+    Err(Error::ToSignInvalid)
+  ));
+
   // compat::verify handles unprefixed Full and unprefixed PoF on P2SH addresses.
   let full_p2sh = sign_full(&nested_p2sh, "p2sh full", &[nested_key], None).unwrap();
   let (variant, verdict) =

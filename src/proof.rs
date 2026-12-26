@@ -162,7 +162,7 @@ impl Proof {
   /// over-limit witnesses), use [`crate::verify`].
   pub fn from_base64(encoded: &str) -> Result<Self> {
     if let Some(variant) = verify::prefixed_or_pof_variant(encoded) {
-      return Self::from_base64_for_variant(encoded, variant);
+      return Self::from_base64_for_variant(encoded, variant.into_variant());
     }
 
     if encoded.len() > MAX_ENCODED_SIZE {
@@ -180,10 +180,13 @@ impl Proof {
     }
 
     match verify::classify_unprefixed(&bytes) {
-      Variant::Legacy => decode_legacy_bytes(&bytes).map(Proof::Legacy),
-      Variant::Full => verify::decode::transaction_from_bytes(&bytes).map(Proof::Full),
-      Variant::ProofOfFunds => verify::decode::psbt_from_bytes(&bytes).map(Proof::ProofOfFunds),
-      Variant::Simple => verify::decode::witness_from_bytes(&bytes).map(Proof::Simple),
+      verify::UnprefixedVariant::Legacy => decode_legacy_bytes(&bytes).map(Proof::Legacy),
+      verify::UnprefixedVariant::Full => {
+        verify::decode::transaction_from_bytes(&bytes).map(Proof::Full)
+      }
+      verify::UnprefixedVariant::Simple => {
+        verify::decode::witness_from_bytes(&bytes).map(Proof::Simple)
+      }
     }
   }
 
@@ -194,14 +197,9 @@ impl Proof {
   /// [`Error::SignatureVariantMismatch`]. Payload decoding is strict about
   /// trailing bytes and bounded against malformed length prefixes.
   pub fn from_base64_for_variant(encoded: &str, variant: Variant) -> Result<Self> {
-    if variant == Variant::Legacy {
-      return decode_legacy_signature(encoded).map(Proof::Legacy);
-    }
-
-    let payload = strip_variant_prefix(encoded, variant.prefix().expect("prefixed variant"))?;
-
     match variant {
       Variant::Simple => {
+        let payload = strip_variant_prefix(encoded, SIMPLE_SIGNATURE_PREFIX)?;
         if payload.len() > MAX_ENCODED_SIZE {
           return Err(Error::ToSignInvalid);
         }
@@ -213,6 +211,7 @@ impl Proof {
         verify::decode::witness_from_bytes(&bytes).map(Proof::Simple)
       }
       Variant::Full => {
+        let payload = strip_variant_prefix(encoded, FULL_SIGNATURE_PREFIX)?;
         if payload.len() > MAX_ENCODED_SIZE {
           return Err(Error::ToSignInvalid);
         }
@@ -224,6 +223,7 @@ impl Proof {
         verify::decode::transaction_from_bytes(&bytes).map(Proof::Full)
       }
       Variant::ProofOfFunds => {
+        let payload = strip_variant_prefix(encoded, POF_SIGNATURE_PREFIX)?;
         if payload.len() > MAX_POF_ENCODED_SIZE {
           return Err(Error::ResourceLimit);
         }
@@ -234,7 +234,7 @@ impl Proof {
           })?;
         verify::decode::psbt_from_bytes(&bytes).map(Proof::ProofOfFunds)
       }
-      Variant::Legacy => unreachable!("handled above"),
+      Variant::Legacy => decode_legacy_signature(encoded).map(Proof::Legacy),
     }
   }
 
