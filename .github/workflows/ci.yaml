@@ -108,3 +108,7 @@ jobs:
         run: cargo clippy --manifest-path differential/Cargo.toml --all-targets -- --deny warnings
       - name: "Run differential tests"
         run: cargo test --manifest-path differential/Cargo.toml
+      - name: "Check fuzz formatting"
+        run: cargo fmt --manifest-path fuzz/Cargo.toml -- --check
+      - name: "Lint fuzz crate"
+        run: cargo clippy --manifest-path fuzz/Cargo.toml --all-targets -- --deny warnings

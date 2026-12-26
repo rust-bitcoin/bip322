@@ -93,38 +93,55 @@ fn fuzz_transaction(data: &[u8]) {
 }
 
 fn fuzz_psbt(data: &[u8]) {
-  let check = preflight::psbt(data);
+  let unbounded = preflight::psbt_with_limit(data, None);
+  let bounded_small = preflight::psbt_with_limit(data, Some(SMALL_WITNESS_LIMIT));
+  let bounded_max = preflight::psbt(data);
+
+  if let Check::Valid(shape) = bounded_small {
+    assert_eq!(bounded_max, Check::Valid(shape));
+  }
+  if let Check::Valid(shape) = bounded_max {
+    assert_eq!(unbounded, Check::Valid(shape));
+  }
 
   let mut reader = data;
   if let Ok(decoded) = Psbt::deserialize_from_reader(&mut reader) {
     if data.len() <= MAX_ENCODING_SIZE {
-      let over_limit = decoded.inputs.iter().any(|input| {
-        input
-          .final_script_witness
-          .as_ref()
-          .is_some_and(|w| w.len() > MAX_WITNESS_ITEMS)
-          || input.non_witness_utxo.as_ref().is_some_and(|tx| {
-            tx.input
-              .iter()
-              .any(|txin| txin.witness.len() > MAX_WITNESS_ITEMS)
-          })
-      });
-
-      let expected = if over_limit {
-        Check::OverLimit
-      } else {
-        Check::Valid(PsbtShape {
-          inputs: decoded.inputs.len(),
-          outputs: decoded.outputs.len(),
-        })
+      let shape = PsbtShape {
+        inputs: decoded.inputs.len(),
+        outputs: decoded.outputs.len(),
       };
       assert_eq!(
-        check,
-        expected,
-        "preflight::psbt mismatch on decoded PSBT (inputs={}, outputs={})",
-        decoded.inputs.len(),
-        decoded.outputs.len()
+        unbounded,
+        Check::Valid(shape),
+        "unbounded preflight::psbt_with_limit mismatch on decoded PSBT ({shape:?})"
       );
+
+      for (limit, result) in [
+        (SMALL_WITNESS_LIMIT, bounded_small),
+        (MAX_WITNESS_ITEMS, bounded_max),
+      ] {
+        let over_limit = decoded.inputs.iter().any(|input| {
+          input
+            .final_script_witness
+            .as_ref()
+            .is_some_and(|w| w.len() > limit)
+            || input
+              .non_witness_utxo
+              .as_ref()
+              .is_some_and(|tx| tx.input.iter().any(|txin| txin.witness.len() > limit))
+        });
+
+        let expected = if over_limit {
+          Check::OverLimit
+        } else {
+          Check::Valid(shape)
+        };
+        assert_eq!(
+          result, expected,
+          "preflight::psbt_with_limit mismatch (limit={limit}, {shape:?})"
+        );
+      }
     }
   }
 }

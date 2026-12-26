@@ -511,6 +511,27 @@ fn witness_item_limit_boundaries_are_inclusive() {
     verify_simple_encoded(&address.to_string(), "foo", &encoded),
     Verification::Inconclusive
   ));
+
+  let (_, mut psbt) =
+    pof_with_bare_proof_input(ScriptBuf::new_p2pkh(&bitcoin::PubkeyHash::all_zeros()));
+  psbt.inputs[1].final_script_witness = Some(witness_with_empty_items(5, &[]));
+  let psbt_bytes = psbt.serialize();
+  let shape = preflight::PsbtShape {
+    inputs: psbt.inputs.len(),
+    outputs: psbt.outputs.len(),
+  };
+  assert_eq!(
+    preflight::psbt_with_limit(&psbt_bytes, Some(5)),
+    preflight::Check::Valid(shape)
+  );
+  assert_eq!(
+    preflight::psbt_with_limit(&psbt_bytes, Some(4)),
+    preflight::Check::OverLimit
+  );
+  assert_eq!(
+    preflight::psbt_with_limit(&psbt_bytes, None),
+    preflight::Check::Valid(shape)
+  );
 }
 
 #[test]

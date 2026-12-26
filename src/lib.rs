@@ -48,7 +48,8 @@ pub mod preflight {
   pub use crate::{
     limits::{MAX_ENCODING_SIZE, MAX_WITNESS_ITEMS},
     verify::preflight::{
-      psbt, transaction, transaction_with_limit, witness, witness_with_limit, Check, PsbtShape,
+      psbt, psbt_with_limit, transaction, transaction_with_limit, witness, witness_with_limit,
+      Check, PsbtShape,
     },
   };
 }

@@ -36,9 +36,9 @@ fuzz target seconds='60':
   cargo +nightly fuzz run {{ target }} -- -max_total_time={{ seconds }}
 
 fuzz-all seconds='60':
-  just fuzz preflight_parity {{ seconds }}
-  just fuzz encoded_api {{ seconds }}
-  just fuzz attacker_vs_kernel {{ seconds }}
+  {{ just_executable() }} fuzz preflight_parity {{ seconds }}
+  {{ just_executable() }} fuzz encoded_api {{ seconds }}
+  {{ just_executable() }} fuzz attacker_vs_kernel {{ seconds }}
 
 locks:
   #!/usr/bin/env bash

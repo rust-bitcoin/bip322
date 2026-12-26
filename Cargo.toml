@@ -10,6 +10,7 @@ rust-version = "1.74.0"
 
 [features]
 default = []
+# Internal unstable feature used by `fuzz/` harnesses; not part of the public API.
 fuzzing = []
 rand = ["dep:rand"]
 

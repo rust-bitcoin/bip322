@@ -74,17 +74,24 @@ fn check(result: Result<(), PreflightError>) -> Check<()> {
 }
 
 /// Checks a PSBT and returns the shape of its unsigned transaction. Witness
-/// item counts are bounded; `OverLimit` reports a PSBT whose final witness or
-/// previous transaction may be upgradeable but exceeds the limit.
+/// item counts are bounded to [`MAX_WITNESS_ITEMS`]; `OverLimit` reports a PSBT
+/// whose final witness or previous transaction may be upgradeable but exceeds
+/// the limit.
 pub fn psbt(bytes: &[u8]) -> Check<PsbtShape> {
-  match psbt_inner(bytes) {
+  psbt_with_limit(bytes, Some(MAX_WITNESS_ITEMS))
+}
+
+/// Checks a PSBT with at most `max_items` items per witness when `max_items`
+/// is set.
+pub fn psbt_with_limit(bytes: &[u8], max_items: Option<usize>) -> Check<PsbtShape> {
+  match psbt_inner(bytes, max_items) {
     Ok(shape) => Check::Valid(shape),
     Err(PreflightError::Malformed) => Check::Malformed,
     Err(PreflightError::OverLimit) => Check::OverLimit,
   }
 }
 
-fn psbt_inner(bytes: &[u8]) -> Result<PsbtShape, PreflightError> {
+fn psbt_inner(bytes: &[u8], max_items: Option<usize>) -> Result<PsbtShape, PreflightError> {
   let mut cursor = Cursor::new(bytes);
   if cursor.take(5).ok_or(PreflightError::Malformed)? != b"psbt\xff" {
     return Err(PreflightError::Malformed);
@@ -128,7 +135,7 @@ fn psbt_inner(bytes: &[u8]) -> Result<PsbtShape, PreflightError> {
           if pair.value.len() > MAX_ENCODING_SIZE {
             return Err(PreflightError::Malformed);
           }
-          match transaction_with_limit(pair.value, Some(MAX_WITNESS_ITEMS)) {
+          match transaction_with_limit(pair.value, max_items) {
             Check::Valid(()) => {}
             Check::Malformed => return Err(PreflightError::Malformed),
             Check::OverLimit => return Err(PreflightError::OverLimit),
@@ -138,7 +145,7 @@ fn psbt_inner(bytes: &[u8]) -> Result<PsbtShape, PreflightError> {
           if pair.value.len() > MAX_ENCODING_SIZE {
             return Err(PreflightError::Malformed);
           }
-          match witness_with_limit(pair.value, Some(MAX_WITNESS_ITEMS)) {
+          match witness_with_limit(pair.value, max_items) {
             Check::Valid(()) => {}
             Check::Malformed => return Err(PreflightError::Malformed),
             Check::OverLimit => return Err(PreflightError::OverLimit),
