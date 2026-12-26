@@ -26,8 +26,10 @@ use bitcoin::secp256k1::ecdsa::{RecoverableSignature, RecoveryId};
 
 /// Maximum Base64 length accepted for a non-standard P2SH-P2WPKH simple
 /// witness. A valid 2-item P2SH-P2WPKH witness is ~107–150 bytes; 1024 bytes
-/// of Base64 leaves generous headroom without allocating large buffers.
+/// of Base64 (768 decoded bytes) leaves generous headroom without allocating
+/// large buffers.
 const MAX_P2SH_SIMPLE_ENCODED_SIZE: usize = 1024;
+const MAX_P2SH_SIMPLE_DECODED_SIZE: usize = 768;
 
 /// Decodes an unprefixed Base64-encoded non-standard P2SH-P2WPKH simple
 /// witness (such as Xverse `signMessage` output with `protocol: "BIP322"` on
@@ -205,71 +207,29 @@ pub fn verify(
   message: impl AsRef<[u8]>,
   signature: &str,
 ) -> (Variant, Verification) {
-  if signature.starts_with(SIMPLE_SIGNATURE_PREFIX)
-    || signature.starts_with(FULL_SIGNATURE_PREFIX)
-    || signature.starts_with(POF_SIGNATURE_PREFIX)
-    || has_base64_psbt_magic(signature)
-  {
-    return crate::verify(address, message, signature);
+  verify::verify_auto(address, message, signature, true)
+}
+
+/// Bounded P2SH witness check used by [`verify`] on unprefixed P2SH inputs:
+/// avoids materializing large witnesses since only a 2-item P2SH-P2WPKH
+/// witness (~107–150 bytes) can ever verify here.
+pub(crate) fn verify_p2sh_simple_bytes(
+  address: &Address,
+  message: impl AsRef<[u8]>,
+  bytes: &[u8],
+) -> Verification {
+  if bytes.len() > MAX_P2SH_SIMPLE_DECODED_SIZE {
+    return Verification::Invalid(Error::SimpleFormatUnsupported {
+      address: address.to_string(),
+    });
   }
-
-  if signature.len() > MAX_ENCODED_SIZE {
-    return (Variant::Simple, Verification::Invalid(Error::ToSignInvalid));
-  }
-
-  let bytes = match general_purpose::STANDARD.decode(signature) {
-    Ok(bytes) => bytes,
-    Err(source) => {
-      return (
-        Variant::Simple,
-        Verification::Invalid(Error::SignatureDecode {
-          source,
-          signature: error::truncate_for_error(signature),
-        }),
-      );
-    }
-  };
-
-  if bytes.len() == 65
-    && (27..=42).contains(&bytes[0])
-    && !verify::preflight::is_exact_witness(&bytes)
-  {
-    return (
-      Variant::Legacy,
-      verify_bip137_bytes(address, message, &bytes),
-    );
-  }
-
-  if bytes.len() <= MAX_ENCODING_SIZE && verify::preflight::is_exact_non_empty_transaction(&bytes) {
-    let verdict = match verify::decode::decode_tx_bytes(address, &bytes, signature) {
-      Ok(Some(to_sign)) => verify_transaction(address, message, &to_sign),
-      Ok(None) => Verification::Inconclusive,
-      Err(error) => Verification::Invalid(error),
-    };
-    return (Variant::Full, verdict);
-  }
-
-  if address.script_pubkey().is_p2sh() {
-    let verdict = match verify::decode::witness_from_bytes(&bytes) {
-      Ok(witness) if witness.len() == 2 => verify_p2sh_simple_witness(address, message, &witness),
-      Ok(_) => Verification::Invalid(Error::SimpleFormatUnsupported {
-        address: address.to_string(),
-      }),
-      Err(error) => Verification::Invalid(error),
-    };
-    return (Variant::Simple, verdict);
-  }
-
-  if let Err(error) = require_simple_format(address) {
-    return (Variant::Simple, Verification::Invalid(error));
-  }
-
-  let verdict = match verify::decode::decode_witness_bytes(address, &bytes) {
-    Ok(Some(witness)) => verify_witness(address, message, &witness),
-    Ok(None) => Verification::Inconclusive,
+  match verify::decode::witness_from_bytes(bytes) {
+    Ok(witness) if witness.len() == 2 => verify_p2sh_simple_witness(address, message, &witness),
+    Ok(_) => Verification::Invalid(Error::SimpleFormatUnsupported {
+      address: address.to_string(),
+    }),
     Err(error) => Verification::Invalid(error),
-  };
-  (Variant::Simple, verdict)
+  }
 }
 
 fn verify_bip137_checked(address: &Address, message: &[u8], signature: &[u8]) -> Result<()> {

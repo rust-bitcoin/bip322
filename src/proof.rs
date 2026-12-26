@@ -183,14 +183,17 @@ impl Proof {
         signature: error::truncate_for_error(encoded),
       })?;
 
+    if bytes.len() > MAX_ENCODING_SIZE {
+      return Err(Error::ToSignInvalid);
+    }
+
     if bytes.len() == 65
       && (27..=42).contains(&bytes[0])
       && !verify::preflight::is_exact_witness(&bytes)
     {
       return decode_legacy_bytes(&bytes).map(Proof::Legacy);
     }
-    if bytes.len() <= MAX_ENCODING_SIZE && verify::preflight::is_exact_non_empty_transaction(&bytes)
-    {
+    if verify::preflight::is_exact_non_empty_transaction(&bytes) {
       return verify::decode::transaction_from_bytes(&bytes).map(Proof::Full);
     }
 

@@ -525,6 +525,13 @@ fn verify_handles_unprefixed_oversized_pof_over_limit_tx_and_bip137_flags() {
   let program = bitcoin::WitnessProgram::new(bitcoin::WitnessVersion::V2, &[0u8; 32]).unwrap();
   let v2_addr = Address::from_witness_program(program, bitcoin::Network::Bitcoin);
 
+  // 5-byte padded truncated unprefixed PSBT ("cHNidP8=") still classifies as ProofOfFunds.
+  let truncated_pof = general_purpose::STANDARD.encode(b"psbt\xff");
+  assert_eq!(truncated_pof, "cHNidP8=");
+  let (variant, verdict) = verify(&segwit, "m", &truncated_pof);
+  assert_eq!(variant, Variant::ProofOfFunds);
+  assert!(verdict.is_invalid());
+
   // Unprefixed oversized PSBT starts with Base64 PSBT magic -> (ProofOfFunds, Inconclusive).
   let mut oversized_pof = general_purpose::STANDARD.encode(b"psbt\xff\x00");
   oversized_pof.push_str(&"A".repeat(MAX_POF_ENCODED_SIZE));

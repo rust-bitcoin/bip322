@@ -308,4 +308,15 @@ fn compat_verify_handles_all_four_families_and_edge_cases() {
     verdict,
     Verification::Invalid(Error::SignatureDecode { .. })
   ));
+
+  // Large unprefixed witness (> 768 bytes) on P2SH is rejected without materializing.
+  let huge_p2sh_witness = Witness::from_slice(&[vec![0xaa; 1000], vec![0xbb; 33]]);
+  let huge_b64 =
+    general_purpose::STANDARD.encode(bitcoin::consensus::serialize(&huge_p2sh_witness));
+  let (variant, verdict) = compat::verify(&xverse_p2sh, "hello", &huge_b64);
+  assert_eq!(variant, Variant::Simple);
+  assert!(matches!(
+    verdict,
+    Verification::Invalid(Error::SimpleFormatUnsupported { .. })
+  ));
 }

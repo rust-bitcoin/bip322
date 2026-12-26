@@ -335,7 +335,7 @@ pub(crate) fn has_base64_psbt_magic(encoded: &str) -> bool {
   let mut decoded = [0u8; 6];
   matches!(
     general_purpose::STANDARD.decode_slice(prefix, &mut decoded),
-    Ok(6) if decoded.starts_with(b"psbt\xff")
+    Ok(n) if n >= 5 && decoded.starts_with(b"psbt\xff")
   )
 }
 

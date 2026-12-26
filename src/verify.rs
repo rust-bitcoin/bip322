@@ -216,6 +216,17 @@ pub fn verify(
   message: impl AsRef<[u8]>,
   signature: &str,
 ) -> (Variant, Verification) {
+  verify_auto(address, message, signature, false)
+}
+
+/// Shared auto-detection path for [`verify`] (`compat = false`) and
+/// [`crate::compat::verify`] (`compat = true`).
+pub(crate) fn verify_auto(
+  address: &Address,
+  message: impl AsRef<[u8]>,
+  signature: &str,
+  compat: bool,
+) -> (Variant, Verification) {
   if signature.starts_with(SIMPLE_SIGNATURE_PREFIX) {
     return (Variant::Simple, verify_simple(address, message, signature));
   }
@@ -246,20 +257,33 @@ pub fn verify(
     }
   };
 
-  if bytes.len() == 65 && (27..=42).contains(&bytes[0]) && !preflight::is_exact_witness(&bytes) {
-    return (
-      Variant::Legacy,
-      verify_legacy_bytes(address, message, &bytes),
-    );
+  if bytes.len() > MAX_ENCODING_SIZE {
+    return (Variant::Simple, Verification::Invalid(Error::ToSignInvalid));
   }
 
-  if bytes.len() <= MAX_ENCODING_SIZE && preflight::is_exact_non_empty_transaction(&bytes) {
+  if bytes.len() == 65 && (27..=42).contains(&bytes[0]) && !preflight::is_exact_witness(&bytes) {
+    let verdict = if compat {
+      crate::compat::verify_bip137_bytes(address, message, &bytes)
+    } else {
+      verify_legacy_bytes(address, message, &bytes)
+    };
+    return (Variant::Legacy, verdict);
+  }
+
+  if preflight::is_exact_non_empty_transaction(&bytes) {
     let verdict = match decode_tx_bytes(address, &bytes, signature) {
       Ok(Some(to_sign)) => verify_transaction(address, message, &to_sign),
       Ok(None) => Verification::Inconclusive,
       Err(error) => Verification::Invalid(error),
     };
     return (Variant::Full, verdict);
+  }
+
+  if compat && address.script_pubkey().is_p2sh() {
+    return (
+      Variant::Simple,
+      crate::compat::verify_p2sh_simple_bytes(address, message, &bytes),
+    );
   }
 
   if let Err(error) = require_simple_format(address) {
