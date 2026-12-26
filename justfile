@@ -7,9 +7,10 @@ clippy:
 ci: clippy differential
   cargo fmt -- --check
   cargo test --all
-  cargo run --example simple_sign_verify_encoded
+  cargo run --example simple_sign_verify
   cargo run --example multisig_psbt
   cargo run --example proof_of_funds
+  cargo run --example verify_auto
 
 fmt:
   cargo fmt --all
