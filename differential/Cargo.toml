@@ -1,0 +1,19 @@
+[workspace]
+
+[package]
+name = "bip322-differential"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+base64 = "0.23.0"
+bip322 = { path = ".." }
+bitcoin = "0.32.5"
+bitcoinkernel = "0.3.2"
+proptest = "1.6"
+rand = "0.9"
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

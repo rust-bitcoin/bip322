@@ -4,7 +4,7 @@ watch +args='test':
 clippy:
   cargo clippy --all --all-targets -- --deny warnings
 
-ci: clippy 
+ci: clippy differential
   cargo fmt -- --check
   cargo test --all
   cargo run --example simple_sign_verify_encoded
@@ -28,6 +28,9 @@ coverage:
 
 mutants:
   cargo mutants -- --lib --all-features
+
+differential:
+  cargo test --manifest-path differential/Cargo.toml
 
 locks:
   #!/usr/bin/env bash
