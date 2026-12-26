@@ -1,6 +1,9 @@
 use std::fmt;
 
-use super::{verify::legacy::decode_legacy_bytes, *};
+use super::{
+  verify::legacy::{decode_legacy_bytes, decode_legacy_signature},
+  *,
+};
 
 /// The four signature variants supported by this crate: BIP-322 simple, full,
 /// and full proof-of-funds, plus BIP-137 legacy.
@@ -118,18 +121,13 @@ impl Proof {
     }
   }
 
-  /// Encodes the proof to its canonical Base64 string representation:
-  /// prefixed with `smp`/`ful`/`pof` for those variants, and standard Base64
-  /// without a prefix for [`Variant::Legacy`]. Identical to [`fmt::Display`].
-  pub fn to_base64(&self) -> String {
-    self.to_string()
-  }
-
   /// Encodes the proof to standard Base64 *without* any variant prefix.
   ///
   /// Useful for callers interoperating with software that expects raw Base64
-  /// witnesses, transactions, PSBTs, or legacy signatures.
-  pub fn encode_unprefixed(&self) -> String {
+  /// witnesses, transactions, PSBTs, or legacy signatures. For the canonical
+  /// BIP-322 v2.2.0 prefixed format (`smp…`/`ful…`/`pof…`), use
+  /// [`fmt::Display`] (`.to_string()`).
+  pub fn to_unprefixed_base64(&self) -> String {
     match self {
       Proof::Simple(witness) => {
         general_purpose::STANDARD.encode(bitcoin::consensus::serialize(witness))
@@ -148,11 +146,14 @@ impl Proof {
   /// variant. For unprefixed strings, classification is structural and
   /// deterministic (never trial-and-error verification):
   /// 1. PSBT magic (`psbt\xff`) -> [`Variant::ProofOfFunds`].
-  /// 2. Exactly 65 bytes with a BIP-137 recovery flag (`27..=42`, not an exact
-  ///    witness) -> [`Variant::Legacy`] (rejecting SegWit flags `35..=42` with
+  /// 2. Exact consensus `Witness` encodings take precedence over Legacy/Full
+  ///    -> [`Variant::Simple`].
+  /// 3. Otherwise, exactly 65 bytes with a BIP-137 recovery flag (`27..=42`)
+  ///    -> [`Variant::Legacy`] (rejecting SegWit flags `35..=42` with
   ///    [`Error::InvalidRecoveryFlag`]).
-  /// 3. An exact consensus-encoded transaction -> [`Variant::Full`].
-  /// 4. Otherwise decoded as a consensus `Witness` -> [`Variant::Simple`]
+  /// 4. Otherwise, an exact non-empty consensus-encoded transaction ->
+  ///    [`Variant::Full`].
+  /// 5. Otherwise decoded as a consensus `Witness` -> [`Variant::Simple`]
   ///    (or the corresponding decode error).
   ///
   /// To require a specific variant regardless of payload structure, use
@@ -160,17 +161,8 @@ impl Proof {
   /// into a `Proof` (preserving address-specific `Inconclusive` results for
   /// over-limit witnesses), use [`crate::verify`].
   pub fn from_base64(encoded: &str) -> Result<Self> {
-    for variant in [Variant::Simple, Variant::Full, Variant::ProofOfFunds] {
-      if variant
-        .prefix()
-        .is_some_and(|prefix| encoded.starts_with(prefix))
-      {
-        return Self::from_base64_for_variant(encoded, variant);
-      }
-    }
-
-    if has_base64_psbt_magic(encoded) {
-      return Self::from_base64_for_variant(encoded, Variant::ProofOfFunds);
+    if let Some(variant) = verify::prefixed_or_pof_variant(encoded) {
+      return Self::from_base64_for_variant(encoded, variant);
     }
 
     if encoded.len() > MAX_ENCODED_SIZE {
@@ -187,17 +179,12 @@ impl Proof {
       return Err(Error::ToSignInvalid);
     }
 
-    if bytes.len() == 65
-      && (27..=42).contains(&bytes[0])
-      && !verify::preflight::is_exact_witness(&bytes)
-    {
-      return decode_legacy_bytes(&bytes).map(Proof::Legacy);
+    match verify::classify_unprefixed(&bytes) {
+      Variant::Legacy => decode_legacy_bytes(&bytes).map(Proof::Legacy),
+      Variant::Full => verify::decode::transaction_from_bytes(&bytes).map(Proof::Full),
+      Variant::ProofOfFunds => verify::decode::psbt_from_bytes(&bytes).map(Proof::ProofOfFunds),
+      Variant::Simple => verify::decode::witness_from_bytes(&bytes).map(Proof::Simple),
     }
-    if verify::preflight::is_exact_non_empty_transaction(&bytes) {
-      return verify::decode::transaction_from_bytes(&bytes).map(Proof::Full);
-    }
-
-    verify::decode::witness_from_bytes(&bytes).map(Proof::Simple)
   }
 
   /// Parses a Base64-encoded proof for a specific `variant`.
@@ -207,7 +194,11 @@ impl Proof {
   /// [`Error::SignatureVariantMismatch`]. Payload decoding is strict about
   /// trailing bytes and bounded against malformed length prefixes.
   pub fn from_base64_for_variant(encoded: &str, variant: Variant) -> Result<Self> {
-    let payload = strip_variant_prefix(encoded, variant.prefix().unwrap_or("legacy"))?;
+    if variant == Variant::Legacy {
+      return decode_legacy_signature(encoded).map(Proof::Legacy);
+    }
+
+    let payload = strip_variant_prefix(encoded, variant.prefix().expect("prefixed variant"))?;
 
     match variant {
       Variant::Simple => {
@@ -243,20 +234,7 @@ impl Proof {
           })?;
         verify::decode::psbt_from_bytes(&bytes).map(Proof::ProofOfFunds)
       }
-      Variant::Legacy => {
-        if payload.len() > MAX_LEGACY_ENCODED_SIZE {
-          return Err(Error::EncodedSignatureTooLong {
-            length: payload.len(),
-            max: MAX_LEGACY_ENCODED_SIZE,
-          });
-        }
-        let bytes = general_purpose::STANDARD
-          .decode(payload)
-          .with_context(|_| error::SignatureDecode {
-            signature: error::truncate_for_error(payload),
-          })?;
-        decode_legacy_bytes(&bytes).map(Proof::Legacy)
-      }
+      Variant::Legacy => unreachable!("handled above"),
     }
   }
 
@@ -279,13 +257,10 @@ impl Proof {
 
 impl fmt::Display for Proof {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    match self {
-      Proof::Simple(_) | Proof::Full(_) | Proof::ProofOfFunds(_) => {
-        f.write_str(self.variant().prefix().expect("prefixed variant"))
-      }
-      Proof::Legacy(_) => Ok(()),
-    }?;
-    f.write_str(&self.encode_unprefixed())
+    if let Some(prefix) = self.variant().prefix() {
+      f.write_str(prefix)?;
+    }
+    f.write_str(&self.to_unprefixed_base64())
   }
 }
 

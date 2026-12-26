@@ -2,7 +2,7 @@
 //! BIP-322 "full (proof of funds)" variant.
 
 use {
-  bip322::{sign_pof, verify_pof, ProofInput, Variant},
+  bip322::{sign_pof, verify_pof, Proof, ProofInput, Variant},
   bitcoin::{Address, Amount, Network, OutPoint, PrivateKey, TxOut},
   std::str::FromStr,
 };
@@ -53,8 +53,12 @@ fn main() {
   assert!(proof.verify(&address, MESSAGE).is_valid());
   assert!(verify_pof(&address, MESSAGE, &signature).is_valid());
 
-  // Inspect the proven UTXOs directly from the typed Proof — no base64 or prefix work.
-  let psbt = proof.as_psbt().expect("proof of funds wraps a PSBT");
+  // On the verifier side, parse the signature string into a typed Proof and inspect the claimed UTXOs.
+  let verified_proof: Proof = signature.parse().unwrap();
+  assert!(verified_proof.verify(&address, MESSAGE).is_valid());
+  let psbt = verified_proof
+    .as_psbt()
+    .expect("proof of funds wraps a PSBT");
   let claimed = &psbt.inputs[1..];
   let total = claimed
     .iter()

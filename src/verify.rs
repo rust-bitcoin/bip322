@@ -42,7 +42,7 @@ pub enum VerifyError {
   #[snafu(display("Signature verification inconclusive"))]
   Inconclusive,
   /// The proof was malformed or failed a required check.
-  #[snafu(display("{source}"))]
+  #[snafu(transparent)]
   Invalid { source: Error },
 }
 
@@ -199,11 +199,12 @@ pub fn verify_pof(address: &Address, message: impl AsRef<[u8]>, to_sign: &str) -
 ///   respectively (mismatched or malformed payloads are `Invalid` for that
 ///   variant, never retried as another variant).
 /// - Unprefixed payloads are classified by structure: PSBT magic selects
-///   Proof of Funds, a 65-byte BIP-137 header (`27..=42`, not an exact
-///   witness) selects Legacy (where strict verification rejects SegWit flags
-///   `35..=42` with [`Error::InvalidRecoveryFlag`]), an exact consensus
-///   `Transaction` selects Full, and everything else is verified as a Simple
-///   witness (matching BIP-322's backwards-compat guidance).
+///   Proof of Funds; exact consensus `Witness` encodings take precedence and
+///   select Simple (matching BIP-322's backwards-compat guidance); otherwise a
+///   65-byte BIP-137 header (`27..=42`) selects Legacy (where strict
+///   verification rejects SegWit flags `35..=42` with
+///   [`Error::InvalidRecoveryFlag`]), an exact non-empty consensus
+///   `Transaction` selects Full, and everything else is verified as Simple.
 ///
 /// For non-standard wallet encodings (such as Xverse P2SH-P2WPKH simple
 /// witnesses or BIP-137 SegWit flags `35..=42`), see [`crate::compat::verify`].
@@ -219,6 +220,37 @@ pub fn verify(
   verify_auto(address, message, signature, false)
 }
 
+/// Detects an explicit BIP-322 variant prefix (`smp`, `ful`, `pof`) or
+/// unprefixed Base64 PSBT magic (`psbt\xff`).
+pub(crate) fn prefixed_or_pof_variant(encoded: &str) -> Option<Variant> {
+  if encoded.starts_with(SIMPLE_SIGNATURE_PREFIX) {
+    Some(Variant::Simple)
+  } else if encoded.starts_with(FULL_SIGNATURE_PREFIX) {
+    Some(Variant::Full)
+  } else if encoded.starts_with(POF_SIGNATURE_PREFIX) || has_base64_psbt_magic(encoded) {
+    Some(Variant::ProofOfFunds)
+  } else {
+    None
+  }
+}
+
+/// Classifies decoded bytes from an unprefixed, non-PSBT signature payload.
+///
+/// Exact consensus witnesses take precedence over Legacy/Full so a valid
+/// unprefixed simple witness can never be misclassified if its bytes also
+/// happen to parse as a 65-byte BIP-137 header or a non-segwit transaction.
+pub(crate) fn classify_unprefixed(bytes: &[u8]) -> Variant {
+  if !preflight::is_exact_witness(bytes) {
+    if bytes.len() == 65 && (27..=42).contains(&bytes[0]) {
+      return Variant::Legacy;
+    }
+    if preflight::is_exact_non_empty_transaction(bytes) {
+      return Variant::Full;
+    }
+  }
+  Variant::Simple
+}
+
 /// Shared auto-detection path for [`verify`] (`compat = false`) and
 /// [`crate::compat::verify`] (`compat = true`).
 pub(crate) fn verify_auto(
@@ -227,17 +259,14 @@ pub(crate) fn verify_auto(
   signature: &str,
   compat: bool,
 ) -> (Variant, Verification) {
-  if signature.starts_with(SIMPLE_SIGNATURE_PREFIX) {
-    return (Variant::Simple, verify_simple(address, message, signature));
-  }
-  if signature.starts_with(FULL_SIGNATURE_PREFIX) {
-    return (Variant::Full, verify_full(address, message, signature));
-  }
-  if signature.starts_with(POF_SIGNATURE_PREFIX) || has_base64_psbt_magic(signature) {
-    return (
-      Variant::ProofOfFunds,
-      verify_pof(address, message, signature),
-    );
+  if let Some(variant) = prefixed_or_pof_variant(signature) {
+    let verdict = match variant {
+      Variant::Simple => verify_simple(address, message, signature),
+      Variant::Full => verify_full(address, message, signature),
+      Variant::ProofOfFunds => verify_pof(address, message, signature),
+      Variant::Legacy => verify_legacy(address, message, signature),
+    };
+    return (variant, verdict);
   }
 
   if signature.len() > MAX_ENCODED_SIZE {
@@ -261,41 +290,51 @@ pub(crate) fn verify_auto(
     return (Variant::Simple, Verification::Invalid(Error::ToSignInvalid));
   }
 
-  if bytes.len() == 65 && (27..=42).contains(&bytes[0]) && !preflight::is_exact_witness(&bytes) {
-    let verdict = if compat {
-      crate::compat::verify_bip137_bytes(address, message, &bytes)
-    } else {
-      verify_legacy_bytes(address, message, &bytes)
-    };
-    return (Variant::Legacy, verdict);
-  }
+  match classify_unprefixed(&bytes) {
+    Variant::Legacy => {
+      let verdict = if compat {
+        crate::compat::verify_bip137_bytes(address, message, &bytes)
+      } else {
+        verify_legacy_bytes(address, message, &bytes)
+      };
+      (Variant::Legacy, verdict)
+    }
+    Variant::Full => {
+      let verdict = match decode_tx_bytes(address, &bytes, signature) {
+        Ok(Some(to_sign)) => verify_transaction(address, message, &to_sign),
+        Ok(None) => Verification::Inconclusive,
+        Err(error) => Verification::Invalid(error),
+      };
+      (Variant::Full, verdict)
+    }
+    Variant::ProofOfFunds => {
+      let verdict = match decode_psbt_bytes(&bytes) {
+        Ok(Some(psbt)) => verify_psbt(address, message, &psbt),
+        Ok(None) => Verification::Inconclusive,
+        Err(error) => Verification::Invalid(error),
+      };
+      (Variant::ProofOfFunds, verdict)
+    }
+    Variant::Simple => {
+      if compat && address.script_pubkey().is_p2sh() {
+        return (
+          Variant::Simple,
+          crate::compat::verify_p2sh_simple_bytes(address, message, &bytes),
+        );
+      }
 
-  if preflight::is_exact_non_empty_transaction(&bytes) {
-    let verdict = match decode_tx_bytes(address, &bytes, signature) {
-      Ok(Some(to_sign)) => verify_transaction(address, message, &to_sign),
-      Ok(None) => Verification::Inconclusive,
-      Err(error) => Verification::Invalid(error),
-    };
-    return (Variant::Full, verdict);
-  }
+      if let Err(error) = require_simple_format(address) {
+        return (Variant::Simple, Verification::Invalid(error));
+      }
 
-  if compat && address.script_pubkey().is_p2sh() {
-    return (
-      Variant::Simple,
-      crate::compat::verify_p2sh_simple_bytes(address, message, &bytes),
-    );
+      let verdict = match decode_witness_bytes(address, &bytes) {
+        Ok(Some(witness)) => verify_witness(address, message, &witness),
+        Ok(None) => Verification::Inconclusive,
+        Err(error) => Verification::Invalid(error),
+      };
+      (Variant::Simple, verdict)
+    }
   }
-
-  if let Err(error) = require_simple_format(address) {
-    return (Variant::Simple, Verification::Invalid(error));
-  }
-
-  let verdict = match decode_witness_bytes(address, &bytes) {
-    Ok(Some(witness)) => verify_witness(address, message, &witness),
-    Ok(None) => Verification::Inconclusive,
-    Err(error) => Verification::Invalid(error),
-  };
-  (Variant::Simple, verdict)
 }
 
 /// Verifies a decoded BIP-322 simple [`Witness`].

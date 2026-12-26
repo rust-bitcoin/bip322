@@ -11,10 +11,11 @@
 //! - **Xverse** `signMessage` with `protocol: "BIP322"` on a P2SH-P2WPKH
 //!   (`3...`) payment address returns a bare 2-item witness `[sig, pubkey]`
 //!   (missing the redeem script in `scriptSig`) instead of a Full proof.
-//! - **Xverse** `signMessage` without a `protocol` parameter — and Electrum
-//!   or `protocol: "ECDSA"` — produces BIP-137 ECDSA signatures on SegWit
-//!   addresses, using recovery flags `35..=38` (P2SH-P2WPKH) or `39..=42`
-//!   (P2WPKH), which rust-bitcoin's `MessageSignature` type does not model.
+//! - **Xverse** `signMessage` without a `protocol` parameter — and other
+//!   BIP-137 wallets such as Trezor, Sparrow, or `protocol: "ECDSA"` signers —
+//!   produces BIP-137 ECDSA signatures on SegWit addresses, using recovery
+//!   flags `35..=38` (P2SH-P2WPKH) or `39..=42` (P2WPKH), which
+//!   rust-bitcoin's `MessageSignature` type does not model.
 //!
 //! Use this module when you explicitly choose to accept those formats.
 //! Strict policy checks (such as requiring `Valid` and rejecting
@@ -47,6 +48,11 @@ pub fn upgrade_p2sh_simple_to_full(
   message: impl AsRef<[u8]>,
   signature: &str,
 ) -> Result<Proof> {
+  if !address.script_pubkey().is_p2sh() {
+    return Err(Error::UnsupportedAddress {
+      address: address.to_string(),
+    });
+  }
   let witness = decode_p2sh_simple_witness(signature)?;
   upgrade_p2sh_simple_witness_to_full(address, message, &witness)
 }
@@ -94,6 +100,7 @@ pub fn upgrade_p2sh_simple_witness_to_full(
     witness.clone(),
     LockParams::default(),
   )?;
+  validate_weight(&to_sign)?;
 
   Ok(Proof::Full(to_sign))
 }
@@ -106,6 +113,11 @@ pub fn verify_p2sh_simple(
   message: impl AsRef<[u8]>,
   signature: &str,
 ) -> Verification {
+  if !address.script_pubkey().is_p2sh() {
+    return Verification::Invalid(Error::UnsupportedAddress {
+      address: address.to_string(),
+    });
+  }
   match decode_p2sh_simple_witness(signature) {
     Ok(witness) => verify_p2sh_simple_witness(address, message, &witness),
     Err(error) => Verification::Invalid(error),
@@ -121,8 +133,7 @@ pub fn verify_p2sh_simple_witness(
   witness: &Witness,
 ) -> Verification {
   match upgrade_p2sh_simple_witness_to_full(address, &message, witness) {
-    Ok(Proof::Full(to_sign)) => verify_transaction(address, message, &to_sign),
-    Ok(_) => unreachable!("upgrade_p2sh_simple_witness_to_full always returns Proof::Full"),
+    Ok(proof) => proof.verify(address, message),
     Err(error) => Verification::Invalid(error),
   }
 }
@@ -165,7 +176,7 @@ pub fn verify_bip137(
 ///
 /// - `27..=30`: uncompressed P2PKH (`1...`)
 /// - `31..=34`: compressed P2PKH (`1...`)
-/// - `35..=38`: P2SH-P2WPKH (`3...`, used by Xverse default and Electrum)
+/// - `35..=38`: P2SH-P2WPKH (`3...`, used by Xverse default, Trezor, Sparrow)
 /// - `39..=42`: P2WPKH (`bc1q...`)
 ///
 /// The header range must match the address type, and the recovered public key
@@ -191,11 +202,12 @@ pub fn verify_bip137_bytes(
 /// verification errors:
 /// - Explicit `smp`, `ful`, `pof` prefixes are verified strictly as that
 ///   BIP-322 variant (no fallback to non-standard formats).
-/// - Unprefixed: PSBT magic -> Proof of Funds; 65 bytes with a BIP-137 flag
-///   (`27..=42`) -> [`Variant::Legacy`] (via [`verify_bip137_bytes`]); exact
-///   `Transaction` -> Full; otherwise witness -> Simple (using
-///   [`verify_p2sh_simple_witness`] for 2-item witnesses on P2SH addresses,
-///   and strict [`verify_witness`] otherwise).
+/// - Unprefixed: PSBT magic -> Proof of Funds; exact consensus `Witness`
+///   encodings take precedence -> Simple (using [`verify_p2sh_simple_witness`]
+///   for 2-item witnesses on P2SH addresses, and strict [`verify_witness`]
+///   otherwise); otherwise 65 bytes with a BIP-137 flag (`27..=42`) ->
+///   [`Variant::Legacy`] (via [`verify_bip137_bytes`]); exact non-empty
+///   `Transaction` -> Full; everything else -> Simple.
 ///
 /// Returns `(detected_variant, verdict)`. [`Variant::Legacy`] is reported for
 /// all BIP-137 ECDSA signatures (including SegWit flags `35..=42`), and
@@ -232,6 +244,12 @@ pub(crate) fn verify_p2sh_simple_bytes(
   }
 }
 
+enum Bip137Kind {
+  P2pkh { compressed: bool },
+  P2shP2wpkh,
+  P2wpkh,
+}
+
 fn verify_bip137_checked(address: &Address, message: &[u8], signature: &[u8]) -> Result<()> {
   if signature.len() != 65 {
     return Err(Error::SignatureLength {
@@ -242,41 +260,24 @@ fn verify_bip137_checked(address: &Address, message: &[u8], signature: &[u8]) ->
 
   let flag = signature[0];
   let spk = address.script_pubkey();
-  let (recid, compressed) = match flag {
-    27..=30 => {
-      if !spk.is_p2pkh() {
-        return Err(Error::UnsupportedAddress {
-          address: address.to_string(),
-        });
-      }
-      (flag - 27, false)
-    }
-    31..=34 => {
-      if !spk.is_p2pkh() {
-        return Err(Error::UnsupportedAddress {
-          address: address.to_string(),
-        });
-      }
-      (flag - 31, true)
-    }
-    35..=38 => {
-      if !spk.is_p2sh() {
-        return Err(Error::UnsupportedAddress {
-          address: address.to_string(),
-        });
-      }
-      (flag - 35, true)
-    }
-    39..=42 => {
-      if !spk.is_p2wpkh() {
-        return Err(Error::UnsupportedAddress {
-          address: address.to_string(),
-        });
-      }
-      (flag - 39, true)
-    }
+  let (recid, kind) = match flag {
+    27..=30 => (flag - 27, Bip137Kind::P2pkh { compressed: false }),
+    31..=34 => (flag - 31, Bip137Kind::P2pkh { compressed: true }),
+    35..=38 => (flag - 35, Bip137Kind::P2shP2wpkh),
+    39..=42 => (flag - 39, Bip137Kind::P2wpkh),
     _ => return Err(Error::InvalidRecoveryFlag { flag }),
   };
+
+  let address_matches_kind = match kind {
+    Bip137Kind::P2pkh { .. } => spk.is_p2pkh(),
+    Bip137Kind::P2shP2wpkh => spk.is_p2sh(),
+    Bip137Kind::P2wpkh => spk.is_p2wpkh(),
+  };
+  if !address_matches_kind {
+    return Err(Error::UnsupportedAddress {
+      address: address.to_string(),
+    });
+  }
 
   let recovery_id = RecoveryId::from_i32(i32::from(recid))
     .map_err(|err| Error::LegacyRecover { source: err.into() })?;
@@ -289,23 +290,20 @@ fn verify_bip137_checked(address: &Address, message: &[u8], signature: &[u8]) ->
     .recover_ecdsa(&msg, &recoverable)
     .map_err(|err| Error::LegacyRecover { source: err.into() })?;
 
-  let pubkey = PublicKey {
-    inner: pubkey_inner,
-    compressed,
-  };
-
-  let derived_spk = match flag {
-    27..=34 => ScriptBuf::new_p2pkh(&pubkey.pubkey_hash()),
-    35..=38 => {
-      let wpk_hash = pubkey
-        .wpubkey_hash()
-        .context(error::UncompressedPublicKey)?;
+  let derived_spk = match kind {
+    Bip137Kind::P2pkh { compressed } => {
+      let pubkey = PublicKey {
+        inner: pubkey_inner,
+        compressed,
+      };
+      ScriptBuf::new_p2pkh(&pubkey.pubkey_hash())
+    }
+    Bip137Kind::P2shP2wpkh => {
+      let wpk_hash = bitcoin::CompressedPublicKey(pubkey_inner).wpubkey_hash();
       ScriptBuf::new_p2sh(&ScriptBuf::new_p2wpkh(&wpk_hash).script_hash())
     }
-    _ => {
-      let wpk_hash = pubkey
-        .wpubkey_hash()
-        .context(error::UncompressedPublicKey)?;
+    Bip137Kind::P2wpkh => {
+      let wpk_hash = bitcoin::CompressedPublicKey(pubkey_inner).wpubkey_hash();
       ScriptBuf::new_p2wpkh(&wpk_hash)
     }
   };

@@ -29,11 +29,11 @@ pub struct ProofInput {
 /// BIP-322 proof.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SignOptions<'a> {
-  /// Witness script (for P2WSH) or redeem script (for bare P2SH multisig).
-  /// Not needed for P2WPKH, P2TR, or P2SH-P2WPKH (derived from the key).
+  /// Witness script (for P2WSH or P2SH-P2WSH) or redeem script (for bare P2SH
+  /// multisig). Not needed for P2WPKH, P2TR, or P2SH-P2WPKH (derived from the
+  /// key).
   pub witness_script: Option<&'a ScriptBuf>,
-  /// Timelocks for `to_sign`. Must remain at `LockParams::default()` for
-  /// simple-format proofs (simple proofs never carry timelocks).
+  /// Timelocks for `to_sign` (`nLockTime` and first-input `nSequence`).
   pub locks: LockParams,
 }
 
@@ -116,10 +116,15 @@ pub fn sign_simple(
 ) -> Result<Proof> {
   require_simple_format(address)?;
 
-  let proof = sign_full(address, message, private_keys, witness_script)?;
-  let Proof::Full(tx) = proof else {
-    unreachable!("sign_full always returns Proof::Full");
-  };
+  let tx = sign_full_tx(
+    address,
+    message,
+    private_keys,
+    SignOptions {
+      witness_script,
+      locks: LockParams::default(),
+    },
+  )?;
 
   Ok(Proof::Simple(
     tx.input
@@ -162,6 +167,15 @@ pub fn sign_full_with_options(
   private_keys: &[PrivateKey],
   options: SignOptions,
 ) -> Result<Proof> {
+  sign_full_tx(address, message, private_keys, options).map(Proof::Full)
+}
+
+fn sign_full_tx(
+  address: &Address,
+  message: impl AsRef<[u8]>,
+  private_keys: &[PrivateKey],
+  options: SignOptions,
+) -> Result<Transaction> {
   if private_keys.is_empty() {
     return Err(Error::NoPrivateKeys);
   }
@@ -180,7 +194,7 @@ pub fn sign_full_with_options(
 
   let to_sign = to_sign.extract_tx().context(error::TransactionExtract)?;
   validate_weight(&to_sign)?;
-  Ok(Proof::Full(to_sign))
+  Ok(to_sign)
 }
 
 /// Signs a BIP-322 proof of funds with default timelocks and returns

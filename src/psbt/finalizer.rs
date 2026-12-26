@@ -113,13 +113,23 @@ fn finalize_input(psbt: &mut Psbt, index: usize, challenge: &ScriptBuf) -> Resul
     .as_ref()
     .is_some_and(|w| !w.is_empty());
   if has_final_script_sig || has_final_witness {
-    if !psbt.inputs[index].partial_sigs.is_empty()
-      || psbt.inputs[index].tap_key_sig.is_some()
-      || !psbt.inputs[index].tap_script_sigs.is_empty()
+    let input = &mut psbt.inputs[index];
+    if !input.partial_sigs.is_empty()
+      || input.tap_key_sig.is_some()
+      || !input.tap_script_sigs.is_empty()
+      || (challenge.is_witness_program() && has_final_script_sig)
+      || (challenge.is_p2pkh() && has_final_witness)
+      || (challenge.is_p2sh() && !has_final_script_sig)
     {
       return Err(Error::ToSignInvalid);
     }
-    clear_non_final_fields(&mut psbt.inputs[index]);
+    if !has_final_script_sig {
+      input.final_script_sig = None;
+    }
+    if !has_final_witness {
+      input.final_script_witness = None;
+    }
+    clear_non_final_fields(input);
     return Ok(());
   }
 

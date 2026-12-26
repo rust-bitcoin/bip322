@@ -45,25 +45,10 @@ pub(super) fn decode_pof(to_sign: &str) -> Result<Option<Psbt>> {
 /// Preflights and consensus-decodes a witness against `address`'s witness
 /// item limit policy (`Ok(None)` means `Inconclusive`).
 pub(crate) fn decode_witness_bytes(address: &Address, bytes: &[u8]) -> Result<Option<Witness>> {
-  // A witness this large exceeds the weight limit on its own.
-  if bytes.len() > MAX_ENCODING_SIZE {
-    return Err(Error::ToSignInvalid);
-  }
-  match preflight::witness_with_limit(bytes, Some(MAX_WITNESS_ITEMS)) {
-    preflight::Check::Valid(()) => {}
-    preflight::Check::Malformed => return Err(Error::InvalidWitness),
-    preflight::Check::OverLimit => {
-      return match witness_limit(address) {
-        WitnessLimit::Invalid => Err(Error::InvalidWitness),
-        WitnessLimit::Inconclusive => Ok(None),
-      };
-    }
-  }
-
-  decode_exact(bytes, |reader| {
-    Witness::consensus_decode_from_finite_reader(reader).context(error::WitnessMalformed)
+  decode_witness_inner(bytes, Some, || match witness_limit(address) {
+    WitnessLimit::Invalid => Err(Error::InvalidWitness),
+    WitnessLimit::Inconclusive => Ok(None),
   })
-  .map(Some)
 }
 
 /// Preflights and consensus-decodes a `to_sign` transaction against
@@ -73,29 +58,18 @@ pub(crate) fn decode_tx_bytes(
   bytes: &[u8],
   to_sign: &str,
 ) -> Result<Option<Transaction>> {
-  // A transaction this large exceeds the weight limit.
-  if bytes.len() > MAX_ENCODING_SIZE {
-    return Err(Error::ToSignInvalid);
-  }
-  match preflight::transaction_with_limit(bytes, Some(MAX_WITNESS_ITEMS)) {
-    preflight::Check::Valid(()) => {}
-    preflight::Check::Malformed => return Err(Error::ToSignInvalid),
-    preflight::Check::OverLimit => {
-      return match witness_limit(address) {
-        WitnessLimit::Invalid => Err(Error::ToSignInvalid),
-        WitnessLimit::Inconclusive => Ok(None),
-      };
-    }
-  }
-
-  decode_exact(bytes, |reader| {
-    Transaction::consensus_decode_from_finite_reader(reader).with_context(|_| {
-      error::TransactionConsensusDecode {
-        transaction: error::truncate_for_error(to_sign),
-      }
-    })
-  })
-  .map(Some)
+  decode_tx_inner(
+    bytes,
+    Some,
+    || match witness_limit(address) {
+      WitnessLimit::Invalid => Err(Error::ToSignInvalid),
+      WitnessLimit::Inconclusive => Ok(None),
+    },
+    |source| Error::TransactionConsensusDecode {
+      source,
+      transaction: error::truncate_for_error(to_sign),
+    },
+  )
 }
 
 /// Preflights and decodes a proof-of-funds PSBT. `Ok(None)` means a local
@@ -132,34 +106,60 @@ pub(crate) fn decode_psbt_bytes(bytes: &[u8]) -> Result<Option<Psbt>> {
 /// [`Error::ResourceLimit`] on over-limit witness item counts (callers without
 /// an address context cannot apply address-dependent upgradeable rules).
 pub(crate) fn witness_from_bytes(bytes: &[u8]) -> Result<Witness> {
+  decode_witness_inner(bytes, std::convert::identity, || Err(Error::ResourceLimit))
+}
+
+/// Decodes an unprefixed transaction payload for [`crate::Proof`].
+pub(crate) fn transaction_from_bytes(bytes: &[u8]) -> Result<Transaction> {
+  decode_tx_inner(
+    bytes,
+    std::convert::identity,
+    || Err(Error::ResourceLimit),
+    |_| Error::ToSignInvalid,
+  )
+}
+
+fn decode_witness_inner<T>(
+  bytes: &[u8],
+  on_valid: impl FnOnce(Witness) -> T,
+  on_over_limit: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+  // A witness this large exceeds the weight limit on its own.
   if bytes.len() > MAX_ENCODING_SIZE {
     return Err(Error::ToSignInvalid);
   }
   match preflight::witness_with_limit(bytes, Some(MAX_WITNESS_ITEMS)) {
     preflight::Check::Valid(()) => {}
     preflight::Check::Malformed => return Err(Error::InvalidWitness),
-    preflight::Check::OverLimit => return Err(Error::ResourceLimit),
+    preflight::Check::OverLimit => return on_over_limit(),
   }
 
   decode_exact(bytes, |reader| {
     Witness::consensus_decode_from_finite_reader(reader).context(error::WitnessMalformed)
   })
+  .map(on_valid)
 }
 
-/// Decodes an unprefixed transaction payload for [`crate::Proof`].
-pub(crate) fn transaction_from_bytes(bytes: &[u8]) -> Result<Transaction> {
+fn decode_tx_inner<T>(
+  bytes: &[u8],
+  on_valid: impl FnOnce(Transaction) -> T,
+  on_over_limit: impl FnOnce() -> Result<T>,
+  on_decode_err: impl FnOnce(bitcoin::consensus::encode::Error) -> Error,
+) -> Result<T> {
+  // A transaction this large exceeds the weight limit.
   if bytes.len() > MAX_ENCODING_SIZE {
     return Err(Error::ToSignInvalid);
   }
   match preflight::transaction_with_limit(bytes, Some(MAX_WITNESS_ITEMS)) {
     preflight::Check::Valid(()) => {}
     preflight::Check::Malformed => return Err(Error::ToSignInvalid),
-    preflight::Check::OverLimit => return Err(Error::ResourceLimit),
+    preflight::Check::OverLimit => return on_over_limit(),
   }
 
   decode_exact(bytes, |reader| {
-    Transaction::consensus_decode_from_finite_reader(reader).map_err(|_| Error::ToSignInvalid)
+    Transaction::consensus_decode_from_finite_reader(reader).map_err(on_decode_err)
   })
+  .map(on_valid)
 }
 
 /// Decodes an unprefixed PSBT payload for [`crate::Proof`].

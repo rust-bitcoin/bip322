@@ -14,9 +14,8 @@ fn proof_roundtrips_all_variants_prefixed_and_unprefixed() {
   assert_eq!(simple_proof.variant(), Variant::Simple);
   assert_eq!(simple_proof.variant().prefix(), Some("smp"));
   assert!(simple_proof.to_string().starts_with("smp"));
-  assert_eq!(simple_proof.to_base64(), simple_proof.to_string());
 
-  let unprefixed = simple_proof.encode_unprefixed();
+  let unprefixed = simple_proof.to_unprefixed_base64();
   assert!(!unprefixed.starts_with("smp"));
   assert_eq!(
     Proof::from_base64(&simple_proof.to_string()).unwrap(),
@@ -38,7 +37,7 @@ fn proof_roundtrips_all_variants_prefixed_and_unprefixed() {
   assert!(full_proof.to_string().starts_with("ful"));
   assert_eq!(full_proof.to_string().parse::<Proof>().unwrap(), full_proof);
   assert_eq!(
-    Proof::from_base64(&full_proof.encode_unprefixed()).unwrap(),
+    Proof::from_base64(&full_proof.to_unprefixed_base64()).unwrap(),
     full_proof,
     "unprefixed transaction should auto-detect as Full"
   );
@@ -65,7 +64,7 @@ fn proof_roundtrips_all_variants_prefixed_and_unprefixed() {
     pof_proof
   );
   assert_eq!(
-    Proof::from_base64(&pof_proof.encode_unprefixed()).unwrap(),
+    Proof::from_base64(&pof_proof.to_unprefixed_base64()).unwrap(),
     pof_proof,
     "unprefixed PSBT should auto-detect via magic bytes as ProofOfFunds"
   );
@@ -78,9 +77,12 @@ fn proof_roundtrips_all_variants_prefixed_and_unprefixed() {
   assert_eq!(legacy_proof.variant(), Variant::Legacy);
   assert_eq!(legacy_proof.variant().prefix(), None);
   assert!(!legacy_proof.to_string().starts_with("smp"));
-  assert_eq!(legacy_proof.to_string(), legacy_proof.encode_unprefixed());
   assert_eq!(
-    Proof::from_base64(legacy_proof.to_base64().as_str()).unwrap(),
+    legacy_proof.to_string(),
+    legacy_proof.to_unprefixed_base64()
+  );
+  assert_eq!(
+    Proof::from_base64(&legacy_proof.to_string()).unwrap(),
     legacy_proof
   );
   assert_valid(legacy_proof.verify(&legacy_addr, "hello"));
@@ -100,6 +102,17 @@ fn proof_accessors_and_try_from_work_for_every_variant() {
   let legacy_addr = addr(LEGACY_ADDRESS);
   let pof_addr = addr(POF_P2TR_ADDRESS);
 
+  // Variant::as_str and Display cover all four variants consistently.
+  for (variant, expected) in [
+    (Variant::Simple, "simple"),
+    (Variant::Full, "full"),
+    (Variant::ProofOfFunds, "pof"),
+    (Variant::Legacy, "legacy"),
+  ] {
+    assert_eq!(variant.as_str(), expected);
+    assert_eq!(variant.to_string(), expected);
+  }
+
   let simple = sign_simple(&segwit, "hello", &[pk(WIF_PRIVATE_KEY)], None).unwrap();
   assert!(simple.as_witness().is_some());
   assert!(simple.as_transaction().is_none());
@@ -108,13 +121,17 @@ fn proof_accessors_and_try_from_work_for_every_variant() {
   let witness = Witness::try_from(simple.clone()).unwrap();
   assert_eq!(simple.as_witness(), Some(&witness));
   assert!(matches!(
-    Transaction::try_from(simple),
-    Err(Error::SignatureVariantMismatch { .. })
+    Transaction::try_from(simple.clone()),
+    Err(Error::SignatureVariantMismatch { expected, found }) if expected == "full" && found == "simple"
   ));
 
   let full = sign_full(&segwit, "hello", &[pk(WIF_PRIVATE_KEY)], None).unwrap();
   assert!(full.as_transaction().is_some());
   assert!(full.as_witness().is_none());
+  assert!(matches!(
+    Witness::try_from(full.clone()),
+    Err(Error::SignatureVariantMismatch { expected, found }) if expected == "simple" && found == "full"
+  ));
 
   let pof = sign_pof(
     &pof_addr,
@@ -126,10 +143,18 @@ fn proof_accessors_and_try_from_work_for_every_variant() {
   .unwrap();
   assert!(pof.as_psbt().is_some());
   assert!(pof.as_transaction().is_none());
+  assert!(matches!(
+    MessageSignature::try_from(pof.clone()),
+    Err(Error::SignatureVariantMismatch { expected, found }) if expected == "legacy" && found == "pof"
+  ));
 
   let legacy = sign_legacy(&legacy_addr, "hello", &pk(WIF_PRIVATE_KEY)).unwrap();
   assert!(legacy.as_legacy().is_some());
   assert!(legacy.as_psbt().is_none());
+  assert!(matches!(
+    Psbt::try_from(legacy),
+    Err(Error::SignatureVariantMismatch { expected, found }) if expected == "pof" && found == "legacy"
+  ));
 }
 
 #[test]
@@ -140,7 +165,19 @@ fn proof_from_base64_rejects_wrong_prefix_and_trailing_bytes() {
 
   assert!(matches!(
     Proof::from_base64_for_variant(&simple, Variant::Full),
-    Err(Error::SignatureVariantMismatch { .. })
+    Err(Error::SignatureVariantMismatch { expected, found }) if expected == "full" && found == "simple"
+  ));
+  assert!(matches!(
+    Proof::from_base64_for_variant(&simple, Variant::Legacy),
+    Err(Error::SignatureVariantMismatch { expected, found }) if expected == "legacy" && found == "simple"
+  ));
+  assert!(matches!(
+    Proof::from_base64_for_variant(&"A".repeat(MAX_LEGACY_ENCODED_SIZE + 4), Variant::Legacy),
+    Err(Error::EncodedSignatureTooLong { .. })
+  ));
+  assert!(matches!(
+    Proof::from_base64_for_variant("not-base64!!!", Variant::Legacy),
+    Err(Error::SignatureDecode { .. })
   ));
 
   // Parse unprefixed simple and verify trailing garbage is rejected.
@@ -167,6 +204,22 @@ fn sixty_five_byte_witness_and_legacy_are_disambiguated() {
   let encoded = general_purpose::STANDARD.encode(bitcoin::consensus::serialize(&witness));
   assert_eq!(encoded.parse::<Proof>().unwrap(), Proof::Simple(witness));
 
+  // 26 empty items + one 37-byte item -> 65-byte exact witness starting with byte 27
+  // (inside BIP-137's 27..=42 range). Exact-witness precedence classifies it as Simple.
+  let mut items = vec![Vec::new(); 26];
+  items.push(vec![0xcd_u8; 37]);
+  let witness_27 = Witness::from_slice(&items);
+  let serialized_27 = bitcoin::consensus::serialize(&witness_27);
+  assert_eq!(serialized_27.len(), 65);
+  assert_eq!(serialized_27[0], 27);
+  let encoded_27 = general_purpose::STANDARD.encode(&serialized_27);
+  assert_eq!(
+    Proof::from_base64(&encoded_27).unwrap(),
+    Proof::Simple(witness_27)
+  );
+  let (variant, _) = verify(&addr(SEGWIT_ADDRESS), "m", &encoded_27);
+  assert_eq!(variant, Variant::Simple);
+
   // A legacy signature starting with header 27 is 65 bytes and picks Legacy.
   let legacy_sig = MessageSignature::try_from(
     sign_legacy(&addr(LEGACY_ADDRESS), "m", &pk(WIF_PRIVATE_KEY)).unwrap(),
@@ -176,6 +229,83 @@ fn sixty_five_byte_witness_and_legacy_are_disambiguated() {
     Proof::from_base64(&Proof::Legacy(legacy_sig).to_string()).unwrap(),
     Proof::Legacy(legacy_sig)
   );
+}
+
+#[test]
+fn unprefixed_valid_simple_witness_colliding_with_transaction_classifies_as_simple() {
+  // An empty-tapscript P2TR script-path witness `[stack_item, "", control_block]` is
+  // cryptographically valid when `stack_item` is script-true (BIP-342). Craft `stack_item`
+  // so the exact serialized witness bytes also parse as a non-empty non-segwit Transaction:
+  //   bytes[0..4]   = nVersion = [0x03, 0x36, stack[0], stack[1]]
+  //   bytes[4]      = vin_count = stack[2] = 0x01
+  //   bytes[5..41]  = prevout = stack[3..39] (36 bytes)
+  //   bytes[41]     = script_sig_len = stack[39] = 0x00
+  //   bytes[42..46] = sequence = stack[40..44] (4 bytes)
+  //   bytes[46]     = vout_count = stack[44] = 0x01
+  //   bytes[47..55] = value = stack[45..53] (8 bytes)
+  //   bytes[55]     = script_pubkey_len = stack[53] = 31 (covers empty tapscript + control block minus 4-byte locktime)
+  //   bytes[56..87] = script_pubkey (31 bytes)
+  //   bytes[87..91] = nLockTime (last 4 bytes of the 33-byte control block)
+  let secp = Secp256k1::new();
+  let internal_key = pk(WIF_PRIVATE_KEY)
+    .public_key(&secp)
+    .inner
+    .x_only_public_key()
+    .0;
+  let empty_script = ScriptBuf::new();
+  let spend_info = bitcoin::taproot::TaprootBuilder::new()
+    .add_leaf(0, empty_script.clone())
+    .unwrap()
+    .finalize(&secp, internal_key)
+    .unwrap();
+  let p2tr_addr = Address::p2tr(
+    &secp,
+    internal_key,
+    spend_info.merkle_root(),
+    bitcoin::Network::Bitcoin,
+  );
+  let control_block = spend_info
+    .control_block(&(
+      empty_script.clone(),
+      bitcoin::taproot::LeafVersion::TapScript,
+    ))
+    .unwrap()
+    .serialize();
+  assert_eq!(control_block.len(), 33);
+
+  let mut stack_item = vec![0u8; 54];
+  stack_item[2] = 1; // vin_count = 1 (also makes stack_item script-true)
+  stack_item[39] = 0; // script_sig_len = 0
+  stack_item[44] = 1; // vout_count = 1
+  stack_item[53] = 31; // script_pubkey_len = 31 -> total 91 bytes
+
+  let witness = Witness::from_slice(&[
+    stack_item.as_slice(),
+    empty_script.as_bytes(),
+    &control_block,
+  ]);
+  let raw = bitcoin::consensus::serialize(&witness);
+  assert_eq!(raw.len(), 91);
+  assert!(crate::verify::preflight::is_exact_witness(&raw));
+  assert!(
+    crate::verify::preflight::is_exact_non_empty_transaction(&raw),
+    "witness bytes must also parse as a non-empty transaction"
+  );
+
+  let unprefixed = general_purpose::STANDARD.encode(&raw);
+  assert_eq!(
+    Proof::from_base64(&unprefixed).unwrap(),
+    Proof::Simple(witness.clone())
+  );
+
+  let (variant, verdict) = verify(&p2tr_addr, "collision test", &unprefixed);
+  assert_eq!(variant, Variant::Simple);
+  assert_valid(verdict);
+
+  let (compat_variant, compat_verdict) =
+    crate::compat::verify(&p2tr_addr, "collision test", &unprefixed);
+  assert_eq!(compat_variant, Variant::Simple);
+  assert_valid(compat_verdict);
 }
 
 #[test]
@@ -316,24 +446,46 @@ fn verification_into_result_never_conflates_inconclusive_with_invalid() {
     "Signature verification inconclusive"
   );
 
+  use std::error::Error as _;
+
   let invalid_err = Verification::Invalid(Error::SignatureInvalid {
     source: secp256k1::Error::IncorrectSignature,
   })
   .into_result()
   .unwrap_err();
-  // Preserves the exact "Invalid signature" message (relied on by `ord` stderr tests).
+  // Preserves the exact "Invalid signature" message (relied on by `ord` stderr tests)
+  // and transparently forwards source() without duplicating Display text.
   assert_eq!(invalid_err.to_string(), "Invalid signature");
   assert!(matches!(invalid_err, VerifyError::Invalid { .. }));
+  assert_eq!(
+    invalid_err.source().map(ToString::to_string),
+    Some(secp256k1::Error::IncorrectSignature.to_string())
+  );
+
+  // An Error with no inner source has source() == None under #[snafu(transparent)].
+  let leaf_err = Verification::Invalid(Error::WitnessEmpty)
+    .into_result()
+    .unwrap_err();
+  assert_eq!(leaf_err.to_string(), "Witness empty");
+  assert!(leaf_err.source().is_none());
 
   assert_eq!(
     Verification::valid().lock_params(),
     Some(LockParams::default())
   );
+  assert_eq!(Verification::Inconclusive.lock_params(), None);
+  assert_eq!(
+    Verification::Invalid(Error::WitnessEmpty).lock_params(),
+    None
+  );
   assert!(Verification::valid().error().is_none());
+  assert!(Verification::valid().into_error().is_none());
   assert!(Verification::Inconclusive.error().is_none());
+  assert!(Verification::Inconclusive.into_error().is_none());
   let invalid = Verification::Invalid(Error::WitnessEmpty);
   assert!(invalid.is_invalid());
   assert!(matches!(invalid.error(), Some(Error::WitnessEmpty)));
+  assert!(matches!(invalid.into_error(), Some(Error::WitnessEmpty)));
 }
 
 #[test]
@@ -371,11 +523,15 @@ fn binary_non_utf8_messages_work_on_simple_full_and_legacy() {
   assert_valid(verify_legacy(&legacy_addr, binary, &legacy_enc));
   assert!(verify_legacy(&legacy_addr, b"other", &legacy_enc).is_invalid());
 
-  // Verify our BIP-137 byte hash helper matches rust-bitcoin's signed_msg_hash for strings.
-  assert_eq!(
-    crate::message::signed_msg_hash_bytes("Hello World"),
-    bitcoin::sign_message::signed_msg_hash("Hello World")
-  );
+  // Verify our BIP-137 byte hash helper matches rust-bitcoin's signed_msg_hash on
+  // empty, short, and >= 253-byte (multi-byte VarInt) messages.
+  let long_msg = "x".repeat(300);
+  for msg in ["", "Hello World", long_msg.as_str()] {
+    assert_eq!(
+      crate::message::signed_msg_hash_bytes(msg),
+      bitcoin::sign_message::signed_msg_hash(msg)
+    );
+  }
 }
 
 #[test]
@@ -389,6 +545,26 @@ fn sign_options_timelocks_and_explicit_p2sh_redeem_script() {
     .lock_time(locks.lock_time)
     .sequence(locks.sequence);
   assert_eq!(options.locks, locks);
+  assert_eq!(SignOptions::new().locks(locks).locks, locks);
+
+  let witness_script = ScriptBuf::from_hex(P2WSH_2OF2_WITNESS_SCRIPT).unwrap();
+  let ws_options = SignOptions::new()
+    .witness_script(&witness_script)
+    .locks(locks);
+  assert_eq!(ws_options.witness_script, Some(&witness_script));
+  let ws_proof = sign_full_with_options(
+    &addr(P2WSH_2OF2_ADDRESS),
+    P2WSH_2OF2_MESSAGE,
+    &[pk(P2WSH_2OF2_PRIVATE_KEY_1), pk(P2WSH_2OF2_PRIVATE_KEY_2)],
+    ws_options,
+  )
+  .unwrap();
+  assert_eq!(
+    ws_proof
+      .verify(&addr(P2WSH_2OF2_ADDRESS), P2WSH_2OF2_MESSAGE)
+      .lock_params(),
+    Some(locks)
+  );
 
   let tx = Transaction::try_from(
     sign_full_with_options(&segwit, "timelocked", &[pk(WIF_PRIVATE_KEY)], options).unwrap(),
@@ -506,7 +682,7 @@ fn psbt_front_door_sets_0x09_and_finalizer_handles_external_finalization() {
     sign_simple(&taproot, "wallet message", &[pk(WIF_PRIVATE_KEY)], None).unwrap(),
   )
   .unwrap();
-  tap_conflict.inputs[0].final_script_witness = Some(tr_witness);
+  tap_conflict.inputs[0].final_script_witness = Some(tr_witness.clone());
   let xonly = XOnlyPublicKey::from_slice(&[2u8; 32]).unwrap();
   let leaf_hash = bitcoin::taproot::TapLeafHash::from_byte_array([3u8; 32]);
   let dummy_sig = bitcoin::taproot::Signature::from_slice(&[1u8; 64]).unwrap();
@@ -517,6 +693,142 @@ fn psbt_front_door_sets_0x09_and_finalizer_handles_external_finalization() {
     finalize_bip322_psbt(tap_conflict),
     Err(Error::ToSignInvalid)
   ));
+
+  // Final witness alongside leftover tap_key_sig is rejected.
+  let mut tap_key_conflict = create_bip322_psbt(&taproot, "wallet message", None).unwrap();
+  tap_key_conflict.inputs[0].final_script_witness = Some(tr_witness.clone());
+  tap_key_conflict.inputs[0].tap_key_sig = Some(dummy_sig);
+  assert!(matches!(
+    finalize_bip322_psbt(tap_key_conflict),
+    Err(Error::ToSignInvalid)
+  ));
+
+  // External final_script_sig-only works for P2PKH and bare P2SH multisig, and
+  // normalizes empty final_script_witness placeholders to None.
+  let legacy_addr = addr(LEGACY_ADDRESS);
+  let full_p2pkh = Transaction::try_from(
+    sign_full(&legacy_addr, "p2pkh ext", &[pk(WIF_PRIVATE_KEY)], None).unwrap(),
+  )
+  .unwrap();
+  let mut ext_p2pkh = create_bip322_psbt(&legacy_addr, "p2pkh ext", None).unwrap();
+  ext_p2pkh.inputs[0].final_script_sig = Some(full_p2pkh.input[0].script_sig.clone());
+  ext_p2pkh.inputs[0].final_script_witness = Some(Witness::new());
+  let p2pkh_proof = finalize_bip322_psbt(ext_p2pkh).unwrap();
+  assert_eq!(p2pkh_proof, Proof::Full(full_p2pkh));
+  assert_valid(p2pkh_proof.verify(&legacy_addr, "p2pkh ext"));
+
+  let bare_p2sh = addr(P2SH_MULTISIG_2OF2_ADDRESS);
+  let bare_redeem = ScriptBuf::from_hex(P2SH_MULTISIG_2OF2_REDEEM_SCRIPT).unwrap();
+  let full_bare_p2sh = Transaction::try_from(
+    sign_full(
+      &bare_p2sh,
+      "p2sh ext",
+      &[
+        pk(P2SH_MULTISIG_2OF2_PRIVATE_KEY_1),
+        pk(P2SH_MULTISIG_2OF2_PRIVATE_KEY_2),
+      ],
+      Some(&bare_redeem),
+    )
+    .unwrap(),
+  )
+  .unwrap();
+  let mut ext_bare_p2sh = create_bip322_psbt(&bare_p2sh, "p2sh ext", Some(&bare_redeem)).unwrap();
+  ext_bare_p2sh.inputs[0].final_script_sig = Some(full_bare_p2sh.input[0].script_sig.clone());
+  let bare_p2sh_proof = finalize_bip322_psbt(ext_bare_p2sh).unwrap();
+  assert_eq!(bare_p2sh_proof, Proof::Full(full_bare_p2sh));
+  assert_valid(bare_p2sh_proof.verify(&bare_p2sh, "p2sh ext"));
+
+  // Empty final_script_sig placeholder alongside valid witness on P2WPKH is normalized to None;
+  // an empty final_script_sig alone with no signatures is rejected.
+  let mut norm_segwit = create_bip322_psbt(&segwit, "wallet message", None).unwrap();
+  let segwit_witness = Witness::try_from(
+    sign_simple(&segwit, "wallet message", &[pk(WIF_PRIVATE_KEY)], None).unwrap(),
+  )
+  .unwrap();
+  norm_segwit.inputs[0].final_script_witness = Some(segwit_witness.clone());
+  norm_segwit.inputs[0].final_script_sig = Some(ScriptBuf::new());
+  let norm_proof = finalize_bip322_psbt(norm_segwit).unwrap();
+  assert_valid(norm_proof.verify(&segwit, "wallet message"));
+
+  let mut empty_sig_only = create_bip322_psbt(&legacy_addr, "p2pkh ext", None).unwrap();
+  empty_sig_only.inputs[0].final_script_sig = Some(ScriptBuf::new());
+  assert!(finalize_bip322_psbt(empty_sig_only).is_err());
+
+  // Script-type mismatches on externally finalized inputs are rejected:
+  // 1) Native SegWit with non-empty final_script_sig.
+  let mut segwit_with_scriptsig = create_bip322_psbt(&segwit, "wallet message", None).unwrap();
+  segwit_with_scriptsig.inputs[0].final_script_witness = Some(segwit_witness);
+  segwit_with_scriptsig.inputs[0].final_script_sig = Some(ScriptBuf::from_bytes(vec![0x51]));
+  assert!(matches!(
+    finalize_bip322_psbt(segwit_with_scriptsig),
+    Err(Error::ToSignInvalid)
+  ));
+
+  // 2) P2PKH with non-empty final_script_witness.
+  let mut p2pkh_with_witness = create_bip322_psbt(&legacy_addr, "p2pkh ext", None).unwrap();
+  p2pkh_with_witness.inputs[0].final_script_sig = Some(ScriptBuf::from_bytes(vec![0x51]));
+  p2pkh_with_witness.inputs[0].final_script_witness = Some(tr_witness.clone());
+  assert!(matches!(
+    finalize_bip322_psbt(p2pkh_with_witness),
+    Err(Error::ToSignInvalid)
+  ));
+
+  // 3) P2SH without final_script_sig (only final_script_witness).
+  let mut p2sh_no_scriptsig = create_bip322_psbt(&nested, "nested wallet", None).unwrap();
+  p2sh_no_scriptsig.inputs[0].final_script_witness = Some(tr_witness);
+  assert!(matches!(
+    finalize_bip322_psbt(p2sh_no_scriptsig),
+    Err(Error::ToSignInvalid)
+  ));
+
+  // Multi-input PoF external finalization: fully external and mixed with partial_sigs.
+  let pof_addr = addr(POF_P2TR_ADDRESS);
+  let proof_input = pof_p2tr_proof_input();
+  let signed_pof = Psbt::try_from(
+    sign_pof(
+      &pof_addr,
+      POF_P2TR_MESSAGE,
+      &[pk(POF_P2TR_CHALLENGE_KEY)],
+      None,
+      std::slice::from_ref(&proof_input),
+    )
+    .unwrap(),
+  )
+  .unwrap();
+
+  // Fully external PoF (both inputs carry final_script_witness, plus empty final_script_sig placeholder).
+  let mut ext_pof = create_bip322_psbt_with_options(
+    &pof_addr,
+    POF_P2TR_MESSAGE,
+    std::slice::from_ref(&proof_input),
+    SignOptions::new(),
+  )
+  .unwrap();
+  ext_pof.inputs[0].final_script_witness = signed_pof.inputs[0].final_script_witness.clone();
+  ext_pof.inputs[0].final_script_sig = Some(ScriptBuf::new());
+  ext_pof.inputs[1].final_script_witness = signed_pof.inputs[1].final_script_witness.clone();
+  let ext_pof_proof = finalize_bip322_psbt(ext_pof).unwrap();
+  assert_eq!(ext_pof_proof.variant(), Variant::ProofOfFunds);
+  assert_eq!(
+    ext_pof_proof.as_psbt().unwrap().inputs[0].final_script_sig,
+    None,
+    "empty placeholder final_script_sig should be normalized to None"
+  );
+  assert_valid(ext_pof_proof.verify(&pof_addr, POF_P2TR_MESSAGE));
+
+  // Mixed PoF: input 0 externally finalized, input 1 signed via sign_bip322_psbt_input.
+  let mut mixed_pof = create_bip322_psbt_with_options(
+    &pof_addr,
+    POF_P2TR_MESSAGE,
+    &[proof_input],
+    SignOptions::new(),
+  )
+  .unwrap();
+  mixed_pof.inputs[0].final_script_witness = signed_pof.inputs[0].final_script_witness.clone();
+  sign_bip322_psbt_input(&mut mixed_pof, &pk(POF_P2TR_PROVEN_KEY_1), 1).unwrap();
+  let mixed_pof_proof = finalize_bip322_psbt(mixed_pof).unwrap();
+  assert_eq!(mixed_pof_proof.variant(), Variant::ProofOfFunds);
+  assert_valid(mixed_pof_proof.verify(&pof_addr, POF_P2TR_MESSAGE));
 }
 
 #[test]
@@ -606,6 +918,45 @@ fn proof_and_decode_errors_bound_oversized_inputs_and_distinguish_limits() {
     err.to_string().len()
   );
   assert!(format!("{err:?}").len() < 512);
+
+  // Multi-byte UTF-8 straddling byte 256 in truncate_for_error backs off to a valid char boundary.
+  let utf8_straddle = format!("{}\u{1F600}tail", "a".repeat(255));
+  let truncated = crate::error::truncate_for_error(&utf8_straddle);
+  assert!(truncated.starts_with(&"a".repeat(255)));
+  assert!(!truncated.contains('\u{1F600}'));
+  assert!(truncated.ends_with(&format!("... ({} bytes)", utf8_straddle.len())));
+
+  // Post-decode bytes.len() > MAX_ENCODING_SIZE guard: MAX_ENCODED_SIZE 'A' chars decode to
+  // 4_000_002 bytes (> MAX_ENCODING_SIZE = 4_000_000) while passing the encoded-length check.
+  let post_decode_over = "A".repeat(MAX_ENCODED_SIZE);
+  assert_eq!(
+    general_purpose::STANDARD
+      .decode(&post_decode_over)
+      .unwrap()
+      .len(),
+    MAX_ENCODING_SIZE + 2
+  );
+  assert!(matches!(
+    Proof::from_base64(&post_decode_over),
+    Err(Error::ToSignInvalid)
+  ));
+  let (variant, verdict) = verify(&addr(SEGWIT_ADDRESS), "m", &post_decode_over);
+  assert_eq!(variant, Variant::Simple);
+  assert!(matches!(
+    verdict,
+    Verification::Invalid(Error::ToSignInvalid)
+  ));
+
+  // has_base64_psbt_magic: < 8 chars returns false, and all 4 top-2-bit patterns of the 6th byte
+  // (00, 01, 10, 11) match Base64-encoded "psbt\xff".
+  assert!(!crate::message::has_base64_psbt_magic("cHNidP8"));
+  for sixth in [0x00_u8, 0x40, 0x80, 0xc0] {
+    let encoded = general_purpose::STANDARD.encode([b'p', b's', b'b', b't', 0xff, sixth]);
+    assert!(
+      crate::message::has_base64_psbt_magic(&encoded),
+      "expected PSBT magic match for 6th byte 0x{sixth:02x} ({encoded})"
+    );
+  }
 
   // Oversized Simple/Full payloads exceed the consensus weight limit -> ToSignInvalid.
   let over_weight = "A".repeat(MAX_ENCODED_SIZE + 4);

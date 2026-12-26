@@ -118,9 +118,19 @@ fn check_all(
   check_legacy(addr, message, legacy_payload, &legacy_encoded);
 
   // Check auto-detection, Proof round-trip, and compat parity invariants.
+  let spk = addr.script_pubkey();
+  let is_non_compat_addr = !spk.is_p2sh() && !spk.is_p2wpkh() && !spk.is_p2pkh();
+
   for s in [simple_payload, full_payload, pof_payload, legacy_payload] {
     let (variant, verdict) = bip322::verify(addr, message, s);
     let (c_variant, c_verdict) = bip322::compat::verify(addr, message, s);
+
+    // On non-compat addresses (P2TR, P2WSH, future witness versions), strict and
+    // compat auto-detection must agree on both variant and verdict for all payloads.
+    if is_non_compat_addr {
+      assert_eq!(variant, c_variant, "non-compat address variant mismatch");
+      assert_verdict_parity(&verdict, &c_verdict, "non-compat address verdict parity");
+    }
 
     // Explicit BIP-322 prefixes must match both strict and compat verifiers.
     if s.starts_with(SIMPLE_SIGNATURE_PREFIX) {
@@ -149,8 +159,22 @@ fn check_all(
       );
     }
 
-    let _ = bip322::compat::verify_p2sh_simple(addr, message, s).is_valid();
-    let _ = bip322::compat::verify_bip137(addr, message, s).is_valid();
+    let p2sh_direct = bip322::compat::verify_p2sh_simple(addr, message, s);
+    let p2sh_upgraded = match bip322::compat::upgrade_p2sh_simple_to_full(addr, message, s) {
+      Ok(proof) => proof.verify(addr, message),
+      Err(err) => bip322::Verification::Invalid(err),
+    };
+    assert_verdict_parity(
+      &p2sh_direct,
+      &p2sh_upgraded,
+      "compat verify_p2sh_simple vs upgrade parity",
+    );
+
+    let bip137 = bip322::compat::verify_bip137(addr, message, s);
+    if spk.is_p2pkh() {
+      let strict_legacy = verify_legacy(addr, message, s);
+      assert_verdict_parity(&bip137, &strict_legacy, "compat bip137 vs legacy on P2PKH");
+    }
   }
 }
 

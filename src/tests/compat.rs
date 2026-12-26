@@ -320,3 +320,103 @@ fn compat_verify_handles_all_four_families_and_edge_cases() {
     Verification::Invalid(Error::SimpleFormatUnsupported { .. })
   ));
 }
+
+#[test]
+fn compat_bip137_and_p2sh_edge_cases() {
+  let xverse_p2sh = addr(XVERSE_P2SH_ADDRESS);
+  let nested_p2sh = addr(NESTED_SEGWIT_ADDRESS);
+  let nested_key = pk(NESTED_SEGWIT_WIF_PRIVATE_KEY);
+  let segwit = addr(SEGWIT_ADDRESS);
+  let legacy_addr = addr(LEGACY_ADDRESS);
+
+  // compat::verify_bip137 rejects explicit BIP-322 prefixes with normalized variant names,
+  // oversized Base64, and invalid Base64.
+  for (prefix, found_name) in [
+    (SIMPLE_SIGNATURE_PREFIX, "simple"),
+    (FULL_SIGNATURE_PREFIX, "full"),
+    (POF_SIGNATURE_PREFIX, "pof"),
+  ] {
+    let prefixed = format!("{prefix}AAAA");
+    assert!(matches!(
+      compat::verify_bip137(&legacy_addr, "m", &prefixed),
+      Verification::Invalid(Error::SignatureVariantMismatch { expected, found })
+        if expected == "legacy" && found == found_name
+    ));
+  }
+  assert!(matches!(
+    compat::verify_bip137(&legacy_addr, "m", &"A".repeat(MAX_LEGACY_ENCODED_SIZE + 4)),
+    Verification::Invalid(Error::EncodedSignatureTooLong { .. })
+  ));
+  assert!(matches!(
+    compat::verify_bip137(&legacy_addr, "m", "not-base64!!!"),
+    Verification::Invalid(Error::SignatureDecode { .. })
+  ));
+
+  // Non-P2SH-P2WPKH P2SH addresses (P2SH multisig and P2SH-P2WSH) reject flags 35..=38.
+  let sig35 = bip137_signature(&nested_key, 35, b"hello");
+  for non_p2sh_p2wpkh in [
+    addr(P2SH_MULTISIG_2OF2_ADDRESS),
+    addr(P2SH_P2WSH_2OF2_ADDRESS),
+  ] {
+    assert!(matches!(
+      compat::verify_bip137_bytes(&non_p2sh_p2wpkh, "hello", &sig35),
+      Verification::Invalid(Error::PublicKeyMismatch)
+    ));
+  }
+
+  // compat::verify_p2sh_simple_bytes: non-2-item witness -> SimpleFormatUnsupported,
+  // malformed witness bytes -> InvalidWitness.
+  let one_item_bytes = bitcoin::consensus::serialize(&Witness::from_slice(&[b"only-one"]));
+  assert!(matches!(
+    compat::verify_p2sh_simple_bytes(&xverse_p2sh, "hello", &one_item_bytes),
+    Verification::Invalid(Error::SimpleFormatUnsupported { .. })
+  ));
+  assert!(matches!(
+    compat::verify_p2sh_simple_bytes(&xverse_p2sh, "hello", &[0x02, 0x10]),
+    Verification::Invalid(Error::InvalidWitness)
+  ));
+
+  // compat::verify_p2sh_simple: non-P2SH rejects before Base64/prefix decoding, while
+  // P2SH checks prefix mismatch, oversized Base64, and invalid Base64.
+  assert!(matches!(
+    compat::verify_p2sh_simple(&segwit, "hello", "not-base64!!!"),
+    Verification::Invalid(Error::UnsupportedAddress { .. })
+  ));
+  assert!(matches!(
+    compat::upgrade_p2sh_simple_to_full(&segwit, "hello", "not-base64!!!"),
+    Err(Error::UnsupportedAddress { .. })
+  ));
+  assert!(matches!(
+    compat::verify_p2sh_simple(&xverse_p2sh, "hello", "smpAAAA"),
+    Verification::Invalid(Error::SignatureVariantMismatch { expected, found })
+      if expected == "unprefixed" && found == "simple"
+  ));
+  assert!(matches!(
+    compat::verify_p2sh_simple(&xverse_p2sh, "hello", &"A".repeat(1028)),
+    Verification::Invalid(Error::EncodedSignatureTooLong { .. })
+  ));
+  assert!(matches!(
+    compat::verify_p2sh_simple(&xverse_p2sh, "hello", "not-base64!!!"),
+    Verification::Invalid(Error::SignatureDecode { .. })
+  ));
+
+  // compat::verify handles unprefixed Full and unprefixed PoF on P2SH addresses.
+  let full_p2sh = sign_full(&nested_p2sh, "p2sh full", &[nested_key], None).unwrap();
+  let (variant, verdict) =
+    compat::verify(&nested_p2sh, "p2sh full", &full_p2sh.to_unprefixed_base64());
+  assert_eq!(variant, Variant::Full);
+  assert_valid(verdict);
+
+  let pof_p2sh = sign_pof(
+    &nested_p2sh,
+    "p2sh pof",
+    &[nested_key],
+    None,
+    &[pof_p2tr_proof_input()],
+  )
+  .unwrap();
+  let (variant, verdict) =
+    compat::verify(&nested_p2sh, "p2sh pof", &pof_p2sh.to_unprefixed_base64());
+  assert_eq!(variant, Variant::ProofOfFunds);
+  assert_valid(verdict);
+}

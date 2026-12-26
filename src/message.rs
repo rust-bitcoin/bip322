@@ -357,19 +357,28 @@ where
   Ok((payload, bytes))
 }
 
+fn variant_name_for_prefix(prefix: &str) -> &str {
+  match prefix {
+    SIMPLE_SIGNATURE_PREFIX => Variant::Simple.as_str(),
+    FULL_SIGNATURE_PREFIX => Variant::Full.as_str(),
+    POF_SIGNATURE_PREFIX => Variant::ProofOfFunds.as_str(),
+    other => other,
+  }
+}
+
 /// Strips the variant prefix, rejecting a signature encoded for a different variant.
 /// An unprefixed signature is returned unchanged.
 pub(crate) fn strip_variant_prefix<'a>(signature: &'a str, expected: &str) -> Result<&'a str> {
-  for prefix in [
-    SIMPLE_SIGNATURE_PREFIX,
-    FULL_SIGNATURE_PREFIX,
-    POF_SIGNATURE_PREFIX,
+  for (prefix, variant) in [
+    (SIMPLE_SIGNATURE_PREFIX, Variant::Simple),
+    (FULL_SIGNATURE_PREFIX, Variant::Full),
+    (POF_SIGNATURE_PREFIX, Variant::ProofOfFunds),
   ] {
     if let Some(rest) = signature.strip_prefix(prefix) {
       if prefix != expected {
         return Err(Error::SignatureVariantMismatch {
-          expected: expected.into(),
-          found: prefix.into(),
+          expected: variant_name_for_prefix(expected).into(),
+          found: variant.as_str().into(),
         });
       }
       return Ok(rest);

@@ -104,10 +104,11 @@ common non-standard wallet outputs:
   witness `[sig, pubkey]` without the redeem script in `scriptSig`.
   `compat::upgrade_p2sh_simple_to_full` converts it into a spec-compliant
   `Proof::Full`, and `compat::verify_p2sh_simple` verifies it directly.
-- **BIP-137 SegWit ECDSA:** Xverse's default `signMessage` (and Electrum or
-  `protocol: "ECDSA"`) emits BIP-137 signatures with header flags `35..=38`
-  (`P2SH-P2WPKH`) or `39..=42` (`P2WPKH`). `compat::verify_bip137` verifies
-  flags `27..=42` on their matching address types.
+- **BIP-137 SegWit ECDSA:** Xverse's default `signMessage` (and BIP-137
+  `35..=42` wallets such as Trezor, Sparrow, or `protocol: "ECDSA"` signers)
+  emits BIP-137 signatures with header flags `35..=38` (`P2SH-P2WPKH`) or
+  `39..=42` (`P2WPKH`). `compat::verify_bip137` verifies flags `27..=42` on
+  their matching address types.
 - **`compat::verify`:** deterministic auto-detection across all of the above
   (explicit `smp`/`ful`/`pof` prefixes still verify strictly).
 
