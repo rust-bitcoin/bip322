@@ -425,26 +425,14 @@ pub fn ecdsa_sign_encoded(
 
 /// Converts a low-S ECDSA signature `(r, s)` into its valid high-S twin `(r, N - s)` in strict DER.
 pub fn make_high_s_der(sig: &ecdsa::Signature) -> Vec<u8> {
-  let compact = sig.serialize_compact();
-  let mut r = [0u8; 32];
+  let mut compact = sig.serialize_compact();
   let mut s = [0u8; 32];
-  r.copy_from_slice(&compact[..32]);
   s.copy_from_slice(&compact[32..]);
-
-  let high_s = sub_be256(&CURVE_ORDER, &s);
-  let r_der = encode_der_int(&r);
-  let s_der = encode_der_int(&high_s);
-
-  let mut out = Vec::with_capacity(6 + r_der.len() + s_der.len());
-  out.push(0x30);
-  out.push((4 + r_der.len() + s_der.len()) as u8);
-  out.push(0x02);
-  out.push(r_der.len() as u8);
-  out.extend_from_slice(&r_der);
-  out.push(0x02);
-  out.push(s_der.len() as u8);
-  out.extend_from_slice(&s_der);
-  out
+  compact[32..].copy_from_slice(&sub_be256(&CURVE_ORDER, &s));
+  ecdsa::Signature::from_compact(&compact)
+    .expect("valid high-S compact signature")
+    .serialize_der()
+    .to_vec()
 }
 
 fn sub_be256(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
@@ -461,17 +449,6 @@ fn sub_be256(a: &[u8; 32], b: &[u8; 32]) -> [u8; 32] {
     }
   }
   assert_eq!(borrow, 0, "high-S subtraction underflowed");
-  out
-}
-
-fn encode_der_int(bytes: &[u8; 32]) -> Vec<u8> {
-  let first_nonzero = bytes.iter().position(|&b| b != 0).unwrap_or(31);
-  let slice = &bytes[first_nonzero..];
-  let mut out = Vec::with_capacity(slice.len() + 1);
-  if slice[0] & 0x80 != 0 {
-    out.push(0x00);
-  }
-  out.extend_from_slice(slice);
   out
 }
 

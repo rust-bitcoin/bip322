@@ -101,10 +101,10 @@ jobs:
         with:
           components: rustfmt, clippy
       - name: "Install C++ build prerequisites"
-        run: sudo apt-get update -y && sudo apt-get install -y cmake build-essential pkg-config
+        run: sudo apt-get update -y && sudo apt-get install -y cmake build-essential pkg-config libboost-dev
       - name: "Check differential formatting"
         run: cargo fmt --manifest-path differential/Cargo.toml -- --check
       - name: "Lint differential crate"
-        run: cargo clippy --manifest-path differential/Cargo.toml --all-targets
+        run: cargo clippy --manifest-path differential/Cargo.toml --all-targets -- --deny warnings
       - name: "Run differential tests"
         run: cargo test --manifest-path differential/Cargo.toml
