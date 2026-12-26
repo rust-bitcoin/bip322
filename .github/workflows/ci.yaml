@@ -91,6 +91,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
+    env:
+      CARGO_TARGET_DIR: ${{ github.workspace }}/differential/target
     steps:
       - name: "Checkout repo"
         uses: actions/checkout@v4
@@ -108,3 +110,7 @@ jobs:
         run: cargo clippy --manifest-path differential/Cargo.toml --all-targets -- --deny warnings
       - name: "Run differential tests"
         run: cargo test --manifest-path differential/Cargo.toml
+      - name: "Check fuzz formatting"
+        run: cargo fmt --manifest-path fuzz/Cargo.toml -- --check
+      - name: "Lint fuzz crate"
+        run: cargo clippy --manifest-path fuzz/Cargo.toml --all-targets -- --deny warnings

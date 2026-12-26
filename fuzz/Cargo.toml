@@ -1,0 +1,39 @@
+[workspace]
+
+[package]
+name = "bip322-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+base64 = "0.23.0"
+bip322 = { path = "..", features = ["fuzzing"] }
+bip322-differential = { path = "../differential" }
+bitcoin = "0.32.5"
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "preflight_parity"
+path = "fuzz_targets/preflight_parity.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "encoded_api"
+path = "fuzz_targets/encoded_api.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "attacker_vs_kernel"
+path = "fuzz_targets/attacker_vs_kernel.rs"
+test = false
+doc = false
+bench = false

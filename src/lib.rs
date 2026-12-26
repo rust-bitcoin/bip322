@@ -42,5 +42,17 @@ pub(crate) use {limits::*, script::*, transaction::*};
 
 type Result<T = (), E = Error> = std::result::Result<T, E>;
 
+#[cfg(feature = "fuzzing")]
+#[doc(hidden)]
+pub mod preflight {
+  pub use crate::{
+    limits::{MAX_ENCODING_SIZE, MAX_WITNESS_ITEMS},
+    verify::preflight::{
+      psbt, psbt_with_limit, transaction, transaction_with_limit, witness, witness_with_limit,
+      Check, PsbtShape,
+    },
+  };
+}
+
 #[cfg(test)]
 mod tests;

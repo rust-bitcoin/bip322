@@ -32,6 +32,14 @@ mutants:
 differential:
   cargo test --manifest-path differential/Cargo.toml
 
+fuzz target seconds='60':
+  cargo +nightly fuzz run {{ target }} -- -max_total_time={{ seconds }}
+
+fuzz-all seconds='60':
+  {{ just_executable() }} fuzz preflight_parity {{ seconds }}
+  {{ just_executable() }} fuzz encoded_api {{ seconds }}
+  {{ just_executable() }} fuzz attacker_vs_kernel {{ seconds }}
+
 locks:
   #!/usr/bin/env bash
   set -euo pipefail

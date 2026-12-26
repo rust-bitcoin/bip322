@@ -27,7 +27,7 @@ pub(crate) const MAX_PUBKEYS_PER_MULTISIG: usize = 20;
 
 /// Maximum size of an encoded transaction or witness. Anything larger
 /// exceeds the consensus weight limit on its own.
-pub(crate) const MAX_ENCODING_SIZE: usize = 4_000_000;
+pub const MAX_ENCODING_SIZE: usize = 4_000_000;
 
 /// Maximum length of the Base64 text encoding of [`MAX_ENCODING_SIZE`] bytes.
 pub(crate) const MAX_ENCODED_SIZE: usize = base64_length(MAX_ENCODING_SIZE);
@@ -46,7 +46,7 @@ pub(crate) const MAX_LEGACY_ENCODED_SIZE: usize = base64_length(65);
 
 /// Maximum number of items in a v0 or v1 witness: the stack, witness script,
 /// control block, and annex.
-pub(crate) const MAX_WITNESS_ITEMS: usize = MAX_STACK_SIZE + 3;
+pub const MAX_WITNESS_ITEMS: usize = MAX_STACK_SIZE + 3;
 
 /// The length of the padded Base64 encoding of `bytes` bytes.
 const fn base64_length(bytes: usize) -> usize {
