@@ -118,7 +118,7 @@ fn finalize_input(psbt: &mut Psbt, index: usize, challenge: &ScriptBuf) -> Resul
       || input.tap_key_sig.is_some()
       || !input.tap_script_sigs.is_empty()
       || (challenge.is_witness_program() && has_final_script_sig)
-      || (challenge.is_p2pkh() && has_final_witness)
+      || (!challenge.is_witness_program() && !challenge.is_p2sh() && has_final_witness)
       || (challenge.is_p2sh() && !has_final_script_sig)
     {
       return Err(Error::ToSignInvalid);

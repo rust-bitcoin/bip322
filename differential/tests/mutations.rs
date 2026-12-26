@@ -632,7 +632,6 @@ proptest! {
   ) {
     let target = SpendTarget::from_seed(spend_type, seed);
 
-
     // 1. Full proof with trailing bytes
     let valid_tx = build_valid_full(&target, &message, locks);
     let mut full_bytes = encode::serialize(&valid_tx);

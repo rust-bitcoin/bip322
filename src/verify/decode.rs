@@ -4,25 +4,29 @@ pub(super) fn decode_simple(address: &Address, signature: &str) -> Result<Option
   // A simple proof is only a witness, so reject addresses whose valid spend
   // needs a scriptSig before decoding attacker-controlled data.
   require_simple_format(address)?;
-  if encoded_size_exceeds(signature, SIMPLE_SIGNATURE_PREFIX, MAX_ENCODED_SIZE)? {
+  let Some((_, bytes)) = decode_bounded_payload(
+    signature,
+    SIMPLE_SIGNATURE_PREFIX,
+    MAX_ENCODED_SIZE,
+    |signature| error::SignatureDecode { signature },
+  )?
+  else {
     return Err(Error::ToSignInvalid);
-  }
-
-  let (_, bytes) = decode_payload(signature, SIMPLE_SIGNATURE_PREFIX, |signature| {
-    error::SignatureDecode { signature }
-  })?;
+  };
 
   decode_witness_bytes(address, &bytes)
 }
 
 pub(super) fn decode_full(address: &Address, to_sign: &str) -> Result<Option<Transaction>> {
-  if encoded_size_exceeds(to_sign, FULL_SIGNATURE_PREFIX, MAX_ENCODED_SIZE)? {
+  let Some((to_sign, bytes)) = decode_bounded_payload(
+    to_sign,
+    FULL_SIGNATURE_PREFIX,
+    MAX_ENCODED_SIZE,
+    |transaction| error::TransactionBase64Decode { transaction },
+  )?
+  else {
     return Err(Error::ToSignInvalid);
-  }
-
-  let (to_sign, bytes) = decode_payload(to_sign, FULL_SIGNATURE_PREFIX, |transaction| {
-    error::TransactionBase64Decode { transaction }
-  })?;
+  };
 
   decode_tx_bytes(address, &bytes, to_sign)
 }
@@ -31,13 +35,15 @@ pub(super) fn decode_full(address: &Address, to_sign: &str) -> Result<Option<Tra
 /// limit, which makes verification inconclusive, or has more inputs than
 /// verification is bounded to.
 pub(super) fn decode_pof(to_sign: &str) -> Result<Option<Psbt>> {
-  if encoded_size_exceeds(to_sign, POF_SIGNATURE_PREFIX, MAX_POF_ENCODED_SIZE)? {
+  let Some((_, bytes)) = decode_bounded_payload(
+    to_sign,
+    POF_SIGNATURE_PREFIX,
+    MAX_POF_ENCODED_SIZE,
+    |transaction| error::TransactionBase64Decode { transaction },
+  )?
+  else {
     return Ok(None);
-  }
-
-  let (_, bytes) = decode_payload(to_sign, POF_SIGNATURE_PREFIX, |transaction| {
-    error::TransactionBase64Decode { transaction }
-  })?;
+  };
 
   decode_psbt_bytes(&bytes)
 }
@@ -168,11 +174,6 @@ pub(crate) fn psbt_from_bytes(bytes: &[u8]) -> Result<Psbt> {
     Some(psbt) => Ok(psbt),
     None => Err(Error::ResourceLimit),
   }
-}
-
-/// Rejects an encoded payload longer than `max_size` before Base64 decoding.
-fn encoded_size_exceeds(encoded: &str, prefix: &str, max_size: usize) -> Result<bool> {
-  Ok(strip_variant_prefix(encoded, prefix)?.len() > max_size)
 }
 
 /// How an address's verification treats a witness over the item limit.

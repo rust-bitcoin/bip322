@@ -339,22 +339,27 @@ pub(crate) fn has_base64_psbt_magic(encoded: &str) -> bool {
   )
 }
 
-/// Strips the variant prefix from an encoded proof and decodes the base64
-/// payload, returning both the payload text and its bytes. `context` builds
-/// the decode error from the truncated payload text.
-pub(crate) fn decode_payload<'a, C>(
+/// Strips the variant prefix from an encoded proof, checks `max_encoded_size`
+/// (returning `Ok(None)` when exceeded), and decodes the Base64 payload,
+/// returning both the stripped payload text and its decoded bytes. `context`
+/// builds the decode error from the truncated payload text.
+pub(crate) fn decode_bounded_payload<'a, C>(
   encoded: &'a str,
   prefix: &str,
+  max_encoded_size: usize,
   context: impl FnOnce(String) -> C,
-) -> Result<(&'a str, Vec<u8>)>
+) -> Result<Option<(&'a str, Vec<u8>)>>
 where
   C: snafu::IntoError<Error, Source = base64::DecodeError>,
 {
   let payload = strip_variant_prefix(encoded, prefix)?;
+  if payload.len() > max_encoded_size {
+    return Ok(None);
+  }
   let bytes = general_purpose::STANDARD
     .decode(payload)
     .with_context(|_| context(error::truncate_for_error(payload)))?;
-  Ok((payload, bytes))
+  Ok(Some((payload, bytes)))
 }
 
 fn variant_name_for_prefix(prefix: &str) -> &str {

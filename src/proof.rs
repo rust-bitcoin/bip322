@@ -199,39 +199,33 @@ impl Proof {
   pub fn from_base64_for_variant(encoded: &str, variant: Variant) -> Result<Self> {
     match variant {
       Variant::Simple => {
-        let payload = strip_variant_prefix(encoded, SIMPLE_SIGNATURE_PREFIX)?;
-        if payload.len() > MAX_ENCODED_SIZE {
-          return Err(Error::ToSignInvalid);
-        }
-        let bytes = general_purpose::STANDARD
-          .decode(payload)
-          .with_context(|_| error::SignatureDecode {
-            signature: error::truncate_for_error(payload),
-          })?;
+        let (_, bytes) = decode_bounded_payload(
+          encoded,
+          SIMPLE_SIGNATURE_PREFIX,
+          MAX_ENCODED_SIZE,
+          |signature| error::SignatureDecode { signature },
+        )?
+        .ok_or(Error::ToSignInvalid)?;
         verify::decode::witness_from_bytes(&bytes).map(Proof::Simple)
       }
       Variant::Full => {
-        let payload = strip_variant_prefix(encoded, FULL_SIGNATURE_PREFIX)?;
-        if payload.len() > MAX_ENCODED_SIZE {
-          return Err(Error::ToSignInvalid);
-        }
-        let bytes = general_purpose::STANDARD
-          .decode(payload)
-          .with_context(|_| error::TransactionBase64Decode {
-            transaction: error::truncate_for_error(payload),
-          })?;
+        let (_, bytes) = decode_bounded_payload(
+          encoded,
+          FULL_SIGNATURE_PREFIX,
+          MAX_ENCODED_SIZE,
+          |transaction| error::TransactionBase64Decode { transaction },
+        )?
+        .ok_or(Error::ToSignInvalid)?;
         verify::decode::transaction_from_bytes(&bytes).map(Proof::Full)
       }
       Variant::ProofOfFunds => {
-        let payload = strip_variant_prefix(encoded, POF_SIGNATURE_PREFIX)?;
-        if payload.len() > MAX_POF_ENCODED_SIZE {
-          return Err(Error::ResourceLimit);
-        }
-        let bytes = general_purpose::STANDARD
-          .decode(payload)
-          .with_context(|_| error::TransactionBase64Decode {
-            transaction: error::truncate_for_error(payload),
-          })?;
+        let (_, bytes) = decode_bounded_payload(
+          encoded,
+          POF_SIGNATURE_PREFIX,
+          MAX_POF_ENCODED_SIZE,
+          |transaction| error::TransactionBase64Decode { transaction },
+        )?
+        .ok_or(Error::ResourceLimit)?;
         verify::decode::psbt_from_bytes(&bytes).map(Proof::ProofOfFunds)
       }
       Variant::Legacy => decode_legacy_signature(encoded).map(Proof::Legacy),

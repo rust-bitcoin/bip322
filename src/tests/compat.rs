@@ -352,6 +352,20 @@ fn compat_bip137_and_p2sh_edge_cases() {
     Verification::Invalid(Error::SignatureDecode { .. })
   ));
 
+  // Valid BIP-137 recovery flags with unrecoverable all-zero compact ECDSA bytes -> LegacyRecover.
+  let mut zero_35 = [0u8; 65];
+  zero_35[0] = 35;
+  assert!(matches!(
+    compat::verify_bip137_bytes(&nested_p2sh, "m", &zero_35),
+    Verification::Invalid(Error::LegacyRecover { .. })
+  ));
+  let mut zero_39 = [0u8; 65];
+  zero_39[0] = 39;
+  assert!(matches!(
+    compat::verify_bip137_bytes(&segwit, "m", &zero_39),
+    Verification::Invalid(Error::LegacyRecover { .. })
+  ));
+
   // Non-P2SH-P2WPKH P2SH addresses (P2SH multisig and P2SH-P2WSH) reject flags 35..=38.
   let sig35 = bip137_signature(&nested_key, 35, b"hello");
   for non_p2sh_p2wpkh in [

@@ -820,7 +820,7 @@ fn psbt_front_door_sets_0x09_and_finalizer_handles_external_finalization() {
   let mut mixed_pof = create_bip322_psbt_with_options(
     &pof_addr,
     POF_P2TR_MESSAGE,
-    &[proof_input],
+    std::slice::from_ref(&proof_input),
     SignOptions::new(),
   )
   .unwrap();
@@ -829,6 +829,75 @@ fn psbt_front_door_sets_0x09_and_finalizer_handles_external_finalization() {
   let mixed_pof_proof = finalize_bip322_psbt(mixed_pof).unwrap();
   assert_eq!(mixed_pof_proof.variant(), Variant::ProofOfFunds);
   assert_valid(mixed_pof_proof.verify(&pof_addr, POF_P2TR_MESSAGE));
+
+  // Externally finalized P2SH-P2WSH PSBT (external BIP-174 finalizer cleared redeem_script
+  // and witness_script, leaving only witness_utxo + final_script_sig + final_script_witness).
+  let p2sh_p2wsh = addr(P2SH_P2WSH_2OF2_ADDRESS);
+  let p2sh_p2wsh_ws = ScriptBuf::from_hex(P2SH_P2WSH_2OF2_WITNESS_SCRIPT).unwrap();
+  let full_p2sh_p2wsh = Transaction::try_from(
+    sign_full(
+      &p2sh_p2wsh,
+      P2SH_P2WSH_2OF2_MESSAGE,
+      &[
+        pk(P2SH_P2WSH_2OF2_PRIVATE_KEY_1),
+        pk(P2SH_P2WSH_2OF2_PRIVATE_KEY_2),
+      ],
+      Some(&p2sh_p2wsh_ws),
+    )
+    .unwrap(),
+  )
+  .unwrap();
+  let mut ext_p2sh_p2wsh =
+    create_bip322_psbt(&p2sh_p2wsh, P2SH_P2WSH_2OF2_MESSAGE, Some(&p2sh_p2wsh_ws)).unwrap();
+  assert!(ext_p2sh_p2wsh.inputs[0].non_witness_utxo.is_none());
+  ext_p2sh_p2wsh.inputs[0].redeem_script = None;
+  ext_p2sh_p2wsh.inputs[0].witness_script = None;
+  ext_p2sh_p2wsh.inputs[0].final_script_sig = Some(full_p2sh_p2wsh.input[0].script_sig.clone());
+  ext_p2sh_p2wsh.inputs[0].final_script_witness = Some(full_p2sh_p2wsh.input[0].witness.clone());
+  let ext_p2sh_p2wsh_proof = finalize_bip322_psbt(ext_p2sh_p2wsh).unwrap();
+  assert_eq!(ext_p2sh_p2wsh_proof, Proof::Full(full_p2sh_p2wsh));
+  assert_valid(ext_p2sh_p2wsh_proof.verify(&p2sh_p2wsh, P2SH_P2WSH_2OF2_MESSAGE));
+
+  // Externally finalized bare P2SH PoF input missing non_witness_utxo (only witness_utxo,
+  // with redeem_script cleared) is rejected per BIP-174 rather than producing an unverifiable PoF.
+  let bare_p2sh_prevout = TxOut {
+    value: Amount::from_sat(100_000),
+    script_pubkey: bare_p2sh.script_pubkey(),
+  };
+  let mut bare_p2sh_pof = create_bip322_psbt_with_options(
+    &pof_addr,
+    POF_P2TR_MESSAGE,
+    &[ProofInput {
+      outpoint: OutPoint {
+        txid: "3333333333333333333333333333333333333333333333333333333333333333"
+          .parse()
+          .unwrap(),
+        vout: 0,
+      },
+      prevout: bare_p2sh_prevout,
+      prev_tx: None,
+      private_keys: Vec::new(),
+      witness_script: None,
+    }],
+    SignOptions::new(),
+  )
+  .unwrap();
+  bare_p2sh_pof.inputs[0].final_script_witness = signed_pof.inputs[0].final_script_witness.clone();
+  bare_p2sh_pof.inputs[1].final_script_sig = Some(ScriptBuf::from_bytes(vec![0x51]));
+  assert!(matches!(
+    finalize_bip322_psbt(bare_p2sh_pof),
+    Err(Error::ToSignInvalid)
+  ));
+
+  // Externally finalized bare non-witness/non-P2SH script (OP_TRUE) carrying a witness is rejected.
+  let (_, mut bare_script_pof) =
+    pof_with_bare_proof_input(ScriptBuf::from_bytes(vec![opcodes::OP_TRUE.to_u8()]));
+  bare_script_pof.inputs[1].final_script_sig = Some(ScriptBuf::from_bytes(vec![0x51]));
+  bare_script_pof.inputs[1].final_script_witness = Some(Witness::from_slice(&[b"stray"]));
+  assert!(matches!(
+    finalize_bip322_psbt(bare_script_pof),
+    Err(Error::ToSignInvalid)
+  ));
 }
 
 #[test]
