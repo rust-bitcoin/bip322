@@ -487,9 +487,19 @@ pub fn verify_psbt(address: &Address, message: impl AsRef<[u8]>, psbt: &Psbt) ->
   }
   let mut all_prevouts = Vec::with_capacity(unsigned_tx.input.len());
   all_prevouts.push(to_spend.output[0].clone());
+  let mut total = Amount::ZERO;
   for index in 1..unsigned_tx.input.len() {
     match resolver.resolve(index) {
-      Ok(prevout) => all_prevouts.push(prevout),
+      Ok(prevout) => {
+        if prevout.value > Amount::MAX_MONEY {
+          return Verification::Invalid(Error::ToSignInvalid);
+        }
+        total = match total.checked_add(prevout.value) {
+          Some(sum) if sum <= Amount::MAX_MONEY => sum,
+          _ => return Verification::Invalid(Error::ToSignInvalid),
+        };
+        all_prevouts.push(prevout);
+      }
       Err(error) => return Verification::Invalid(error),
     }
   }

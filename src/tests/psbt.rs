@@ -743,7 +743,8 @@ fn taproot_psbt_default_sighash_and_finalizer_cleanup() {
     },
   )
   .unwrap();
-  psbt.inputs[0].sighash_type = Some(TapSighashType::Default.into());
+  // Input 0 leaves sighash_type unset -> defaults to 64-byte SIGHASH_DEFAULT.
+  // Input 1 explicitly requests SIGHASH_ALL -> 65-byte signature is honored.
   sign_bip322_psbt_input(
     &mut psbt,
     &PrivateKey::from_wif(POF_P2TR_CHALLENGE_KEY).unwrap(),
@@ -754,12 +755,19 @@ fn taproot_psbt_default_sighash_and_finalizer_cleanup() {
     psbt.inputs[0].tap_key_sig.unwrap().sighash_type,
     TapSighashType::Default
   );
+  assert_eq!(psbt.inputs[0].tap_key_sig.unwrap().to_vec().len(), 64);
+  psbt.inputs[1].sighash_type = Some(TapSighashType::All.into());
   sign_bip322_psbt_input(
     &mut psbt,
     &PrivateKey::from_wif(POF_P2TR_PROVEN_KEY_1).unwrap(),
     1,
   )
   .unwrap();
+  assert_eq!(
+    psbt.inputs[1].tap_key_sig.unwrap().sighash_type,
+    TapSighashType::All
+  );
+  assert_eq!(psbt.inputs[1].tap_key_sig.unwrap().to_vec().len(), 65);
 
   let secp = Secp256k1::new();
   let private_key = PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap();
@@ -783,7 +791,7 @@ fn taproot_psbt_default_sighash_and_finalizer_cleanup() {
 
   for input in &mut psbt.inputs {
     if input.sighash_type.is_none() {
-      input.sighash_type = Some(TapSighashType::All.into());
+      input.sighash_type = Some(TapSighashType::Default.into());
     }
     input.partial_sigs.insert(public_key, ecdsa_signature);
     input.redeem_script = Some(ScriptBuf::new());

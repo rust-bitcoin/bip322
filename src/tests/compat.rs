@@ -414,8 +414,26 @@ fn compat_bip137_and_p2sh_edge_cases() {
     Verification::Invalid(Error::SignatureDecode { .. })
   ));
 
-  // Oversized typed 2-item witness with a matching compressed pubkey fails weight validation.
+  // Exact MAX_P2SH_SIMPLE_DECODED_SIZE (768 decoded bytes / 1024 Base64 chars) boundary
+  // passes the size guards in both compat::verify and compat::verify_p2sh_simple.
   let matching_pubkey = nested_key.public_key(&Secp256k1::new()).to_bytes();
+  let exact_768_witness = Witness::from_slice(&[vec![0u8; 730], matching_pubkey.clone()]);
+  let exact_768_bytes = bitcoin::consensus::serialize(&exact_768_witness);
+  assert_eq!(exact_768_bytes.len(), 768);
+  let exact_768_b64 = general_purpose::STANDARD.encode(&exact_768_bytes);
+  assert_eq!(exact_768_b64.len(), 1024);
+  assert!(matches!(
+    compat::verify_p2sh_simple(&nested_p2sh, "hello", &exact_768_b64),
+    Verification::Invalid(Error::InvalidWitness)
+  ));
+  let (variant, verdict) = compat::verify(&nested_p2sh, "hello", &exact_768_b64);
+  assert_eq!(variant, Variant::Simple);
+  assert!(matches!(
+    verdict,
+    Verification::Invalid(Error::InvalidWitness)
+  ));
+
+  // Oversized typed 2-item witness with a matching compressed pubkey fails weight validation.
   let mut oversized_witness = Witness::new();
   oversized_witness.push(vec![0u8; MAX_ENCODING_SIZE]);
   oversized_witness.push(matching_pubkey);

@@ -116,9 +116,9 @@ pub(crate) fn truncate_for_error(input: &str) -> String {
   if input.len() <= MAX_LEN {
     return input.to_owned();
   }
-  let mut end = MAX_LEN;
-  while !input.is_char_boundary(end) {
-    end -= 1;
-  }
+  let end = (0..=MAX_LEN)
+    .rev()
+    .find(|&i| input.is_char_boundary(i))
+    .unwrap_or(0);
   format!("{}... ({} bytes)", &input[..end], input.len())
 }

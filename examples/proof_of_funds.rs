@@ -56,14 +56,13 @@ fn main() {
   // On the verifier side, parse the signature string into a typed Proof and inspect the claimed UTXOs.
   let verified_proof: Proof = signature.parse().unwrap();
   assert!(verified_proof.verify(&address, MESSAGE).is_valid());
-  let psbt = verified_proof
-    .as_psbt()
-    .expect("proof of funds wraps a PSBT");
-  let claimed = &psbt.inputs[1..];
+  let claimed = verified_proof.claimed_utxos().unwrap();
   let total = claimed
     .iter()
-    .map(|input| input.witness_utxo.as_ref().unwrap().value)
-    .sum::<Amount>();
+    .try_fold(Amount::ZERO, |acc, utxo| {
+      acc.checked_add(utxo.prevout.value)
+    })
+    .unwrap();
 
   println!(
     "valid signatures: signer claims {} UTXOs worth {total} — check each outpoint against the UTXO set on-chain before trusting this!",

@@ -48,6 +48,21 @@ impl fmt::Display for Variant {
   }
 }
 
+/// A UTXO claimed by a [`Proof::ProofOfFunds`] proof.
+///
+/// Both `outpoint` and `prevout` come from the prover's PSBT: verifying a proof
+/// of funds checks the cryptographic signatures against these claimed values,
+/// **not** that the outpoint exists or remains unspent on-chain. Callers must
+/// independently check each claimed UTXO against the UTXO set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimedUtxo {
+  /// The outpoint (`txid:vout`) spent by the proof input.
+  pub outpoint: OutPoint,
+  /// The claimed previous output (`value` and `script_pubkey`), resolved from
+  /// the PSBT's `witness_utxo` or `non_witness_utxo`.
+  pub prevout: TxOut,
+}
+
 /// A parsed message-signature proof in one of the four supported variants.
 ///
 /// `Proof` owns encoding and decoding of Base64 signatures, including the
@@ -119,6 +134,47 @@ impl Proof {
       Proof::Legacy(signature) => Some(signature),
       _ => None,
     }
+  }
+
+  /// Resolves the proven UTXOs claimed by a [`Proof::ProofOfFunds`] (inputs
+  /// `1..`), handling `witness_utxo`, `non_witness_utxo`, and same-transaction
+  /// `non_witness_utxo` inheritance identically to [`verify_psbt`].
+  ///
+  /// Returns an empty `Vec` for non-[`Proof::ProofOfFunds`] variants.
+  ///
+  /// **Important:** These UTXOs are self-reported by the prover. Always verify
+  /// the proof with [`Proof::verify`] **and** confirm every returned outpoint's
+  /// existence, script, value, and unspent status against the UTXO set.
+  pub fn claimed_utxos(&self) -> Result<Vec<ClaimedUtxo>> {
+    let Proof::ProofOfFunds(psbt) = self else {
+      return Ok(Vec::new());
+    };
+
+    check_input_count(psbt.unsigned_tx.input.len())?;
+    validate_psbt_structure(psbt)?;
+    if psbt.unsigned_tx.input.len() < 2 {
+      return Err(Error::ToSignInvalid);
+    }
+
+    let resolver = PrevoutResolver::new(psbt)?;
+    let mut claimed = Vec::with_capacity(psbt.unsigned_tx.input.len() - 1);
+    let mut total = Amount::ZERO;
+    for (index, txin) in psbt.unsigned_tx.input.iter().enumerate().skip(1) {
+      let prevout = resolver.resolve(index)?;
+      if prevout.value > Amount::MAX_MONEY {
+        return Err(Error::ToSignInvalid);
+      }
+      total = match total.checked_add(prevout.value) {
+        Some(sum) if sum <= Amount::MAX_MONEY => sum,
+        _ => return Err(Error::ToSignInvalid),
+      };
+      claimed.push(ClaimedUtxo {
+        outpoint: txin.previous_output,
+        prevout,
+      });
+    }
+
+    Ok(claimed)
   }
 
   /// Encodes the proof to standard Base64 *without* any variant prefix.

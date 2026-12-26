@@ -230,7 +230,23 @@ pub(crate) fn create_proof_psbt(
     psbt.inputs[0].non_witness_utxo = Some(to_spend.clone());
   }
 
+  let mut total = Amount::ZERO;
   for (index, input) in proof_inputs.iter().enumerate() {
+    if input.prevout.value > Amount::MAX_MONEY {
+      return Err(Error::InvalidProofInput {
+        index,
+        reason: "prevout value exceeds MAX_MONEY".into(),
+      });
+    }
+    total = match total.checked_add(input.prevout.value) {
+      Some(sum) if sum <= Amount::MAX_MONEY => sum,
+      _ => {
+        return Err(Error::InvalidProofInput {
+          index,
+          reason: "total proven value exceeds MAX_MONEY".into(),
+        });
+      }
+    };
     set_proof_input_utxo(&mut psbt.inputs[index + 1], input, index)?;
   }
 

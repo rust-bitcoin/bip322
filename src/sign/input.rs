@@ -207,6 +207,25 @@ fn sign_p2wpkh_witness(
   Ok(witness)
 }
 
+/// A temporary secp256k1 [`Keypair`] erased on drop.
+pub(crate) struct TemporaryKeypair(Keypair);
+
+impl TemporaryKeypair {
+  pub(crate) fn new(keypair: Keypair) -> Self {
+    Self(keypair)
+  }
+
+  pub(crate) fn as_keypair(&self) -> &Keypair {
+    &self.0
+  }
+}
+
+impl Drop for TemporaryKeypair {
+  fn drop(&mut self) {
+    self.0.non_secure_erase();
+  }
+}
+
 /// Sign for taproot inputs
 pub(crate) fn create_message_signature_taproot(
   to_sign: &Psbt,
@@ -222,12 +241,12 @@ pub(crate) fn create_message_signature_taproot(
   let mut to_sign = to_sign.clone();
 
   let secp = Secp256k1::new();
-  let key_pair = Keypair::from_secret_key(&secp, &private_key.inner);
+  let internal = TemporaryKeypair::new(Keypair::from_secret_key(&secp, &private_key.inner));
 
-  let (x_only_public_key, _parity) = XOnlyPublicKey::from_keypair(&key_pair);
+  let (x_only_public_key, _parity) = XOnlyPublicKey::from_keypair(internal.as_keypair());
   to_sign.inputs[input_index].tap_internal_key = Some(x_only_public_key);
 
-  let sighash_type = TapSighashType::All;
+  let sighash_type = TapSighashType::Default;
 
   let mut sighash_cache = SighashCache::new(to_sign.unsigned_tx.clone());
 
@@ -235,11 +254,14 @@ pub(crate) fn create_message_signature_taproot(
     .taproot_key_spend_signature_hash(input_index, &sighash::Prevouts::All(prevouts), sighash_type)
     .map_err(|_| Error::ToSignInvalid)?;
 
-  let key_pair = key_pair
-    .tap_tweak(&secp, to_sign.inputs[input_index].tap_merkle_root)
-    .to_keypair();
+  let tweaked = TemporaryKeypair::new(
+    internal
+      .as_keypair()
+      .tap_tweak(&secp, to_sign.inputs[input_index].tap_merkle_root)
+      .to_keypair(),
+  );
 
-  let (output_key, _parity) = XOnlyPublicKey::from_keypair(&key_pair);
+  let (output_key, _parity) = XOnlyPublicKey::from_keypair(tweaked.as_keypair());
   if prevouts[input_index].script_pubkey
     != ScriptBuf::new_p2tr_tweaked(output_key.dangerous_assume_tweaked())
   {
@@ -250,14 +272,14 @@ pub(crate) fn create_message_signature_taproot(
     secp.sign_schnorr_with_aux_rand(
       &secp256k1::Message::from_digest_slice(sighash.as_ref())
         .expect("should be cryptographically secure hash"),
-      &key_pair,
+      tweaked.as_keypair(),
       &aux_rand,
     )
   } else {
     secp.sign_schnorr_no_aux_rand(
       &secp256k1::Message::from_digest_slice(sighash.as_ref())
         .expect("should be cryptographically secure hash"),
-      &key_pair,
+      tweaked.as_keypair(),
     )
   };
 

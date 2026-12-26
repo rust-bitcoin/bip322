@@ -46,8 +46,8 @@ pub fn sign_bip322_psbt_input(
 
   if challenge.is_p2tr() {
     let sighash_type = signing_taproot_sighash(&psbt.inputs[input_index])?;
-    let key_pair = Keypair::from_secret_key(&secp, &private_key.inner);
-    let (x_only_public_key, _parity) = XOnlyPublicKey::from_keypair(&key_pair);
+    let internal = TemporaryKeypair::new(Keypair::from_secret_key(&secp, &private_key.inner));
+    let (x_only_public_key, _parity) = XOnlyPublicKey::from_keypair(internal.as_keypair());
 
     let sighash = SighashCache::new(psbt.unsigned_tx.clone())
       .taproot_key_spend_signature_hash(
@@ -57,11 +57,14 @@ pub fn sign_bip322_psbt_input(
       )
       .expect("signature hash should compute");
 
-    let key_pair = key_pair
-      .tap_tweak(&secp, psbt.inputs[input_index].tap_merkle_root)
-      .to_keypair();
+    let tweaked = TemporaryKeypair::new(
+      internal
+        .as_keypair()
+        .tap_tweak(&secp, psbt.inputs[input_index].tap_merkle_root)
+        .to_keypair(),
+    );
 
-    let (output_key, _parity) = XOnlyPublicKey::from_keypair(&key_pair);
+    let (output_key, _parity) = XOnlyPublicKey::from_keypair(tweaked.as_keypair());
     if *challenge != ScriptBuf::new_p2tr_tweaked(output_key.dangerous_assume_tweaked()) {
       return Err(Error::PublicKeyMismatch);
     }
@@ -71,9 +74,9 @@ pub fn sign_bip322_psbt_input(
     let msg = secp256k1::Message::from_digest_slice(sighash.as_ref())
       .expect("should be cryptographically secure hash");
     let signature = if let Some(aux_rand) = default_aux_rand() {
-      secp.sign_schnorr_with_aux_rand(&msg, &key_pair, &aux_rand)
+      secp.sign_schnorr_with_aux_rand(&msg, tweaked.as_keypair(), &aux_rand)
     } else {
-      secp.sign_schnorr_no_aux_rand(&msg, &key_pair)
+      secp.sign_schnorr_no_aux_rand(&msg, tweaked.as_keypair())
     };
 
     psbt.inputs[input_index].tap_key_sig = Some(bitcoin::taproot::Signature {

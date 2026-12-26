@@ -14,7 +14,7 @@ pub(crate) fn declared_ecdsa_sighash(input: &bitcoin::psbt::Input) -> Result<Ecd
 
 pub(crate) fn signing_taproot_sighash(input: &bitcoin::psbt::Input) -> Result<TapSighashType> {
   match input.sighash_type {
-    None => Ok(TapSighashType::All),
+    None => Ok(TapSighashType::Default),
     Some(sighash_type) if sighash_type.to_u32() == 1 => Ok(TapSighashType::All),
     Some(sighash_type) if sighash_type.to_u32() == 0 => Ok(TapSighashType::Default),
     Some(sighash_type) => Err(Error::SigHashTypeUnsupported {

@@ -279,7 +279,8 @@ fn verify_rejects_non_sighash_all_signatures() {
   let mut items = Witness::try_from(crate::sign::sign_simple(&p2tr, "foo", &[key], None).unwrap())
     .unwrap()
     .to_vec();
-  *items[0].last_mut().unwrap() = 0x02;
+  assert_eq!(items[0].len(), 64);
+  items[0].push(0x02);
   assert!(matches!(
     crate::verify::verify_witness(&p2tr, "foo", &Witness::from_slice(&items)),
     Verification::Invalid(Error::SigHashTypeUnsupported { .. })

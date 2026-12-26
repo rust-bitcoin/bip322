@@ -5,9 +5,17 @@ use pretty_assertions::assert_eq;
 #[cfg(not(feature = "rand"))]
 #[test]
 fn simple_sign_taproot() {
+  let proof = crate::sign::sign_simple(
+    &addr(TAPROOT_ADDRESS),
+    "Hello World",
+    &[pk(WIF_PRIVATE_KEY)],
+    None,
+  )
+  .unwrap();
+  assert_eq!(proof.as_witness().unwrap().nth(0).unwrap().len(), 64);
   assert_eq!(
-    crate::sign::sign_simple(&addr(TAPROOT_ADDRESS), "Hello World", &[pk(WIF_PRIVATE_KEY)], None).unwrap().to_string(),
-    "smpAUHd69PrJQEv+oKTfZ8l+WROBHuy9HKrbFCJu7U1iK2iiEy1vMU5EfMtjc+VSHM7aU0SDbak5IUZRVno2P5mjSafAQ=="
+    proof.to_string(),
+    "smpAUDjpClYFHngjnqQ3F0/3dyrLsOHFNEm4rKaaAc9GsfhC5+DngPJmXTeAmz+yfsVRa61PD2k9/CEQnLDvNUn9Qug"
   );
 }
 

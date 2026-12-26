@@ -83,25 +83,9 @@ fn p2tr_explicit_default_sighash_is_invalid() {
   .unwrap()
   .to_vec();
 
-  // The producer uses ALL. Re-sign as DEFAULT so only the forbidden explicit
-  // 0x00 representation distinguishes this from a valid 64-byte signature.
-  let to_spend = create_to_spend(&address, "foo");
-  let psbt = create_to_sign(&to_spend, None, LockParams::default()).unwrap();
-  let sighash = SighashCache::new(psbt.unsigned_tx)
-    .taproot_key_spend_signature_hash(
-      0,
-      &sighash::Prevouts::All(&to_spend.output),
-      TapSighashType::Default,
-    )
-    .unwrap();
-  let secp = Secp256k1::new();
-  let keypair =
-    Keypair::from_secret_key(&secp, &PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap().inner)
-      .tap_tweak(&secp, None)
-      .to_keypair();
-  let signature =
-    secp.sign_schnorr_no_aux_rand(&Message::from_digest(sighash.to_byte_array()), &keypair);
-  witness[0] = signature.as_ref().to_vec();
+  // The producer emits a valid 64-byte SIGHASH_DEFAULT signature; appending
+  // an explicit 0x00 byte produces the forbidden 65-byte representation.
+  assert_eq!(witness[0].len(), 64);
   witness[0].push(0);
 
   assert!(matches!(
@@ -754,7 +738,7 @@ fn p2tr_empty_witness_and_wrong_length_signatures_are_invalid() {
   .nth(0)
   .unwrap()
   .to_vec();
-  assert_eq!(signature.len(), 65);
+  assert_eq!(signature.len(), 64);
 
   for length in [63, 66] {
     let mut resized = signature.clone();

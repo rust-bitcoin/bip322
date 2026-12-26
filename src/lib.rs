@@ -37,7 +37,7 @@ pub use {
   error::Error,
   limits::{MAX_POF_DECODED_SIZE, MAX_PROOF_INPUTS},
   message::*,
-  proof::{Proof, Variant},
+  proof::{ClaimedUtxo, Proof, Variant},
   psbt::*,
   sign::*,
   verify::*,

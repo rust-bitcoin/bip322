@@ -959,6 +959,28 @@ fn verify_handles_unprefixed_oversized_pof_over_limit_tx_and_bip137_flags() {
     Err(Error::InvalidRecoveryFlag { flag: 35 })
   ));
 
+  // Empty input and non-65-byte non-witness inputs starting with a BIP-137 flag byte
+  // classify as Variant::Simple (never panicking or misrouting to Variant::Legacy).
+  assert!(matches!(Proof::from_base64(""), Err(Error::InvalidWitness)));
+  let (empty_variant, empty_verdict) = verify(&segwit, "hello", "");
+  assert_eq!(empty_variant, Variant::Simple);
+  assert!(matches!(
+    empty_verdict,
+    Verification::Invalid(Error::InvalidWitness)
+  ));
+
+  let short_flag_b64 = general_purpose::STANDARD.encode([27u8, 0xff]);
+  assert!(matches!(
+    Proof::from_base64(&short_flag_b64),
+    Err(Error::InvalidWitness)
+  ));
+  let (short_variant, short_verdict) = verify(&segwit, "hello", &short_flag_b64);
+  assert_eq!(short_variant, Variant::Simple);
+  assert!(matches!(
+    short_verdict,
+    Verification::Invalid(Error::InvalidWitness)
+  ));
+
   // verify_legacy rejects explicit BIP-322 prefixes with SignatureVariantMismatch.
   for prefix in [
     SIMPLE_SIGNATURE_PREFIX,
@@ -994,6 +1016,36 @@ fn proof_and_decode_errors_bound_oversized_inputs_and_distinguish_limits() {
   assert!(truncated.starts_with(&"a".repeat(255)));
   assert!(!truncated.contains('\u{1F600}'));
   assert!(truncated.ends_with(&format!("... ({} bytes)", utf8_straddle.len())));
+
+  // Pre-decode length check runs before Base64 decoding: oversized invalid Base64 returns
+  // ToSignInvalid rather than SignatureDecode.
+  let oversized_invalid_b64 = "!".repeat(MAX_ENCODED_SIZE + 1);
+  assert!(matches!(
+    Proof::from_base64(&oversized_invalid_b64),
+    Err(Error::ToSignInvalid)
+  ));
+  let (variant, verdict) = verify(&addr(SEGWIT_ADDRESS), "m", &oversized_invalid_b64);
+  assert_eq!(variant, Variant::Simple);
+  assert!(matches!(
+    verdict,
+    Verification::Invalid(Error::ToSignInvalid)
+  ));
+
+  // Exact MAX_ENCODING_SIZE (4_000_000 decoded bytes / MAX_ENCODED_SIZE Base64 chars)
+  // passes both size guards and reaches consensus decoding (failing with TrailingBytes).
+  let exact_limit_bytes = vec![0u8; MAX_ENCODING_SIZE];
+  let exact_limit_b64 = general_purpose::STANDARD.encode(&exact_limit_bytes);
+  assert_eq!(exact_limit_b64.len(), MAX_ENCODED_SIZE);
+  assert!(matches!(
+    Proof::from_base64(&exact_limit_b64),
+    Err(Error::TrailingBytes)
+  ));
+  let (variant, verdict) = verify(&addr(SEGWIT_ADDRESS), "m", &exact_limit_b64);
+  assert_eq!(variant, Variant::Simple);
+  assert!(matches!(
+    verdict,
+    Verification::Invalid(Error::TrailingBytes)
+  ));
 
   // Post-decode bytes.len() > MAX_ENCODING_SIZE guard: MAX_ENCODED_SIZE 'A' chars decode to
   // 4_000_002 bytes (> MAX_ENCODING_SIZE = 4_000_000) while passing the encoded-length check.
@@ -1096,4 +1148,121 @@ fn errors_are_std_error_send_sync_for_anyhow_and_cli_callers() {
       .unwrap_err(),
   );
   assert!(boxed.to_string().starts_with("Decode error for signature"));
+}
+
+#[test]
+fn proof_claimed_utxos_resolves_segwit_legacy_and_inherited_non_witness_utxos() {
+  // Non-PoF variants return an empty list.
+  let simple = sign_simple(&addr(SEGWIT_ADDRESS), "msg", &[pk(WIF_PRIVATE_KEY)], None).unwrap();
+  let full = sign_full(&addr(SEGWIT_ADDRESS), "msg", &[pk(WIF_PRIVATE_KEY)], None).unwrap();
+  let legacy = sign_legacy(&addr(LEGACY_ADDRESS), "msg", &pk(WIF_PRIVATE_KEY)).unwrap();
+  assert!(simple.claimed_utxos().unwrap().is_empty());
+  assert!(full.claimed_utxos().unwrap().is_empty());
+  assert!(legacy.claimed_utxos().unwrap().is_empty());
+
+  // PoF with a SegWit UTXO and two legacy UTXOs from the same previous transaction.
+  let legacy_addr = addr(LEGACY_ADDRESS);
+  let prev_tx = Transaction {
+    version: Version::TWO,
+    lock_time: LockTime::ZERO,
+    input: vec![TxIn {
+      previous_output: OutPoint {
+        txid: "1111111111111111111111111111111111111111111111111111111111111111"
+          .parse()
+          .unwrap(),
+        vout: 0,
+      },
+      script_sig: ScriptBuf::new(),
+      sequence: Sequence::MAX,
+      witness: Witness::new(),
+    }],
+    output: vec![
+      TxOut {
+        value: Amount::from_sat(12_000),
+        script_pubkey: legacy_addr.script_pubkey(),
+      },
+      TxOut {
+        value: Amount::from_sat(34_000),
+        script_pubkey: legacy_addr.script_pubkey(),
+      },
+    ],
+  };
+  let prev_txid = prev_tx.compute_txid();
+  let segwit_input = pof_p2tr_proof_input();
+  let legacy_in_0 = ProofInput {
+    outpoint: OutPoint {
+      txid: prev_txid,
+      vout: 0,
+    },
+    prevout: prev_tx.output[0].clone(),
+    prev_tx: Some(prev_tx.clone()),
+    private_keys: vec![pk(WIF_PRIVATE_KEY)],
+    witness_script: None,
+  };
+  let legacy_in_1 = ProofInput {
+    outpoint: OutPoint {
+      txid: prev_txid,
+      vout: 1,
+    },
+    prevout: prev_tx.output[1].clone(),
+    prev_tx: Some(prev_tx),
+    private_keys: vec![pk(WIF_PRIVATE_KEY)],
+    witness_script: None,
+  };
+
+  let proof = sign_pof(
+    &addr(POF_P2TR_ADDRESS),
+    POF_P2TR_MESSAGE,
+    &[pk(POF_P2TR_CHALLENGE_KEY)],
+    None,
+    &[
+      segwit_input.clone(),
+      legacy_in_0.clone(),
+      legacy_in_1.clone(),
+    ],
+  )
+  .unwrap();
+  assert!(proof
+    .verify(&addr(POF_P2TR_ADDRESS), POF_P2TR_MESSAGE)
+    .is_valid());
+
+  let expected = vec![
+    ClaimedUtxo {
+      outpoint: segwit_input.outpoint,
+      prevout: segwit_input.prevout,
+    },
+    ClaimedUtxo {
+      outpoint: legacy_in_0.outpoint,
+      prevout: legacy_in_0.prevout,
+    },
+    ClaimedUtxo {
+      outpoint: legacy_in_1.outpoint,
+      prevout: legacy_in_1.prevout,
+    },
+  ];
+  assert_eq!(proof.claimed_utxos().unwrap(), expected);
+
+  // Drop the duplicate non_witness_utxo on input 3 so it must inherit from input 2.
+  let mut inherited_psbt = proof.as_psbt().unwrap().clone();
+  inherited_psbt.inputs[3].non_witness_utxo = None;
+  let inherited_proof = Proof::ProofOfFunds(inherited_psbt);
+  assert!(inherited_proof
+    .verify(&addr(POF_P2TR_ADDRESS), POF_P2TR_MESSAGE)
+    .is_valid());
+  assert_eq!(inherited_proof.claimed_utxos().unwrap(), expected);
+
+  // Missing prevout on a claimed input is rejected.
+  let mut missing_utxo = proof.as_psbt().unwrap().clone();
+  missing_utxo.inputs[1].witness_utxo = None;
+  assert!(matches!(
+    Proof::ProofOfFunds(missing_utxo).claimed_utxos(),
+    Err(Error::ToSignInvalid)
+  ));
+
+  // Single-input PSBT is not a valid PoF.
+  let single = create_bip322_psbt(&addr(SEGWIT_ADDRESS), "msg", None).unwrap();
+  assert!(matches!(
+    Proof::ProofOfFunds(single).claimed_utxos(),
+    Err(Error::ToSignInvalid)
+  ));
 }

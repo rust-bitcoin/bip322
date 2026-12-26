@@ -1054,3 +1054,96 @@ fn producers_validate_legacy_proof_input_utxo_data() {
     );
   }
 }
+
+#[test]
+fn pof_rejects_prevout_values_and_totals_exceeding_max_money() {
+  let address = addr(POF_P2TR_ADDRESS);
+  let key = pk(POF_P2TR_CHALLENGE_KEY);
+
+  // Producer rejects a single input above MAX_MONEY.
+  let over_max = ProofInput {
+    prevout: TxOut {
+      value: Amount::from_sat(Amount::MAX_MONEY.to_sat() + 1),
+      ..pof_p2tr_proof_input().prevout
+    },
+    ..pof_p2tr_proof_input()
+  };
+  assert!(matches!(
+    sign_pof(&address, POF_P2TR_MESSAGE, &[key], None, &[over_max]),
+    Err(Error::InvalidProofInput { index: 0, .. })
+  ));
+
+  // Producer rejects two inputs whose individual values are valid but sum > MAX_MONEY.
+  let half_plus = Amount::from_sat(Amount::MAX_MONEY.to_sat() / 2 + 1);
+  let first = ProofInput {
+    prevout: TxOut {
+      value: half_plus,
+      ..pof_p2tr_proof_input().prevout
+    },
+    ..pof_p2tr_proof_input()
+  };
+  let second = ProofInput {
+    outpoint: OutPoint {
+      txid: "2222222222222222222222222222222222222222222222222222222222222222"
+        .parse()
+        .unwrap(),
+      vout: 0,
+    },
+    prevout: TxOut {
+      value: half_plus,
+      ..pof_p2tr_proof_input().prevout
+    },
+    ..pof_p2tr_proof_input()
+  };
+  assert!(matches!(
+    sign_pof(
+      &address,
+      POF_P2TR_MESSAGE,
+      &[key],
+      None,
+      &[first.clone(), second.clone()],
+    ),
+    Err(Error::InvalidProofInput { index: 1, .. })
+  ));
+
+  // Verifier and claimed_utxos reject a crafted PSBT whose prevout exceeds MAX_MONEY or
+  // whose total overflows MAX_MONEY.
+  let valid_two = sign_pof(
+    &address,
+    POF_P2TR_MESSAGE,
+    &[key],
+    None,
+    &[
+      pof_p2tr_proof_input(),
+      ProofInput {
+        outpoint: second.outpoint,
+        ..pof_p2tr_proof_input()
+      },
+    ],
+  )
+  .unwrap();
+
+  let mut single_over = valid_two.as_psbt().unwrap().clone();
+  single_over.inputs[1].witness_utxo.as_mut().unwrap().value =
+    Amount::from_sat(Amount::MAX_MONEY.to_sat() + 1);
+  assert!(matches!(
+    verify_psbt(&address, POF_P2TR_MESSAGE, &single_over),
+    Verification::Invalid(Error::ToSignInvalid)
+  ));
+  assert!(matches!(
+    Proof::ProofOfFunds(single_over).claimed_utxos(),
+    Err(Error::ToSignInvalid)
+  ));
+
+  let mut sum_over = valid_two.as_psbt().unwrap().clone();
+  sum_over.inputs[1].witness_utxo.as_mut().unwrap().value = half_plus;
+  sum_over.inputs[2].witness_utxo.as_mut().unwrap().value = half_plus;
+  assert!(matches!(
+    verify_psbt(&address, POF_P2TR_MESSAGE, &sum_over),
+    Verification::Invalid(Error::ToSignInvalid)
+  ));
+  assert!(matches!(
+    Proof::ProofOfFunds(sum_over).claimed_utxos(),
+    Err(Error::ToSignInvalid)
+  ));
+}
