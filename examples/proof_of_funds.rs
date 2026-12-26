@@ -2,7 +2,7 @@
 //! BIP-322 "full (proof of funds)" variant.
 
 use {
-  bip322::{sign_pof, verify_pof_encoded, Proof, Variant},
+  bip322::{sign_pof, verify_pof, ProofInput, Variant},
   bitcoin::{Address, Amount, Network, OutPoint, PrivateKey, TxOut},
   std::str::FromStr,
 };
@@ -12,7 +12,7 @@ const WIF_PRIVATE_KEY: &str = "L3VFeEujGtevx9w18HD1fhRbCH67Az2dpCymeRE1SoPK6XQta
 const MESSAGE: &str = "I control these coins; (50, 000sat) and (125,000sat)";
 
 fn main() {
-  let address: Address = Address::from_str(ADDRESS)
+  let address = Address::from_str(ADDRESS)
     .unwrap()
     .require_network(Network::Bitcoin)
     .unwrap();
@@ -31,7 +31,7 @@ fn main() {
 
   let inputs = utxos
     .iter()
-    .map(|(outpoint, sats)| bip322::ProofInput {
+    .map(|(outpoint, sats)| ProofInput {
       outpoint: OutPoint::from_str(outpoint).unwrap(),
       prevout: TxOut {
         value: Amount::from_sat(*sats),
@@ -44,29 +44,25 @@ fn main() {
     })
     .collect::<Vec<_>>();
 
-  // sign_pof returns the finalized PSBT (also kept intact as the proof packet).
-  let psbt = sign_pof(&address, MESSAGE, &[private_key], None, &inputs).unwrap();
-  let proof = Proof::from(psbt);
-  println!("signature: {proof}");
+  // sign_pof returns Proof::ProofOfFunds wrapping the finalized PSBT.
+  let proof = sign_pof(&address, MESSAGE, &[private_key], None, &inputs).unwrap();
+  let signature = proof.to_string(); // "pof..."
+  println!("signature: {signature}");
 
-  if proof.variant() != Variant::ProofOfFunds || !proof.verify(&address, MESSAGE).is_valid() {
-    panic!("proof of funds verification failed");
-  }
-
-  // Or verify straight from the encoded string without manual prefix handling.
-  assert!(verify_pof_encoded(&address, MESSAGE, &proof.to_string()).is_valid());
+  assert_eq!(proof.variant(), Variant::ProofOfFunds);
+  assert!(proof.verify(&address, MESSAGE).is_valid());
+  assert!(verify_pof(&address, MESSAGE, &signature).is_valid());
 
   // Inspect the proven UTXOs directly from the typed Proof — no base64 or prefix work.
-  if let Proof::ProofOfFunds(psbt) = &proof {
-    let claimed = &psbt.inputs[1..];
-    let total = claimed
-      .iter()
-      .map(|input| input.witness_utxo.as_ref().unwrap().value)
-      .sum::<Amount>();
+  let psbt = proof.as_psbt().expect("proof of funds wraps a PSBT");
+  let claimed = &psbt.inputs[1..];
+  let total = claimed
+    .iter()
+    .map(|input| input.witness_utxo.as_ref().unwrap().value)
+    .sum::<Amount>();
 
-    println!(
-      "valid signatures: signer claims {} UTXOs worth {total} — check each outpoint against the UTXO set on-chain before trusting this!",
-      claimed.len()
-    );
-  }
+  println!(
+    "valid signatures: signer claims {} UTXOs worth {total} — check each outpoint against the UTXO set on-chain before trusting this!",
+    claimed.len()
+  );
 }

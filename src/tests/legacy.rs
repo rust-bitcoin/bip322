@@ -5,7 +5,7 @@ use pretty_assertions::assert_eq;
 #[test]
 fn signature_decode_error() {
   assert_eq!(
-    match crate::verify::verify_simple_encoded(
+    match crate::verify::verify_simple(
       &addr(TAPROOT_ADDRESS),
       "Hello World",
       "invalid signature not in base64 encoding"
@@ -17,7 +17,7 @@ fn signature_decode_error() {
   );
 
   assert_eq!(
-    match crate::verify::verify_simple_encoded(&addr(TAPROOT_ADDRESS), "Hello World", "smpAkcwRAIgM2gBAQqvZX15ZiysmKmQpDrG83avLIT492QBzLnQIxYCIBaTpOaD20qRlEylyxFSeEA2ba9YOixpX8z46TSDtS40ASECx/EgAxlkQpQ9hYjgGu6EBCPMVPwVIVJqO4XCsMvViH") {
+    match crate::verify::verify_simple(&addr(TAPROOT_ADDRESS), "Hello World", "smpAkcwRAIgM2gBAQqvZX15ZiysmKmQpDrG83avLIT492QBzLnQIxYCIBaTpOaD20qRlEylyxFSeEA2ba9YOixpX8z46TSDtS40ASECx/EgAxlkQpQ9hYjgGu6EBCPMVPwVIVJqO4XCsMvViH") {
       Verification::Invalid(error) => error.to_string(),
       other => panic!("got {other:?}"),
     },
@@ -27,11 +27,12 @@ fn signature_decode_error() {
 
 #[test]
 fn roundtrip_legacy() {
-  assert!(crate::verify::verify_legacy_encoded(
+  assert!(crate::verify::verify_legacy(
     &addr(LEGACY_ADDRESS),
     "Hello World",
-    &crate::sign::sign_legacy_encoded(&addr(LEGACY_ADDRESS), "Hello World", &pk(WIF_PRIVATE_KEY))
+    &crate::sign::sign_legacy(&addr(LEGACY_ADDRESS), "Hello World", &pk(WIF_PRIVATE_KEY))
       .unwrap()
+      .to_string()
   )
   .is_valid(),);
 }
@@ -41,9 +42,11 @@ fn roundtrip_legacy_typed() {
   let address = Address::from_str(LEGACY_ADDRESS).unwrap().assume_checked();
   let private_key = PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap();
 
-  let signature = crate::sign::sign_legacy(&address, "foo", &private_key).unwrap();
+  let signature =
+    MessageSignature::try_from(crate::sign::sign_legacy(&address, "foo", &private_key).unwrap())
+      .unwrap();
 
-  assert!(crate::verify::verify_legacy(&address, "foo", &signature).is_valid());
+  assert!(crate::verify::verify_legacy_signature(&address, "foo", &signature).is_valid());
 }
 
 #[test]
@@ -57,41 +60,48 @@ fn verify_legacy_rejects_invalid_proofs() {
   );
   let segwit_address = Address::from_str(SEGWIT_ADDRESS).unwrap().assume_checked();
 
-  let signature = crate::sign::sign_legacy(&address, "foo", &private_key).unwrap();
-  let encoded =
-    crate::sign::sign_legacy_encoded(&addr(LEGACY_ADDRESS), "foo", &pk(WIF_PRIVATE_KEY)).unwrap();
+  let signature =
+    MessageSignature::try_from(crate::sign::sign_legacy(&address, "foo", &private_key).unwrap())
+      .unwrap();
+  let encoded = crate::sign::sign_legacy(&addr(LEGACY_ADDRESS), "foo", &pk(WIF_PRIVATE_KEY))
+    .unwrap()
+    .to_string();
 
   // Wrong message recovers a different public key and fails key matching.
   assert!(matches!(
-    crate::verify::verify_legacy(&address, "bar", &signature),
+    crate::verify::verify_legacy_signature(&address, "bar", &signature),
     Verification::Invalid(Error::PublicKeyMismatch)
   ));
   assert!(matches!(
-    crate::verify::verify_legacy_encoded(&addr(LEGACY_ADDRESS), "bar", &encoded),
+    crate::verify::verify_legacy(&addr(LEGACY_ADDRESS), "bar", &encoded),
     Verification::Invalid(Error::PublicKeyMismatch)
   ));
 
   // Signature from an unrelated P2PKH key must not verify for the victim address.
-  let attacker_sig = crate::sign::sign_legacy(&other_address, "foo", &other_key).unwrap();
+  let attacker_sig = MessageSignature::try_from(
+    crate::sign::sign_legacy(&other_address, "foo", &other_key).unwrap(),
+  )
+  .unwrap();
   let attacker_encoded =
-    crate::sign::sign_legacy_encoded(&other_address, "foo", &pk(NESTED_SEGWIT_WIF_PRIVATE_KEY))
-      .unwrap();
+    crate::sign::sign_legacy(&other_address, "foo", &pk(NESTED_SEGWIT_WIF_PRIVATE_KEY))
+      .unwrap()
+      .to_string();
   assert!(matches!(
-    crate::verify::verify_legacy(&address, "foo", &attacker_sig),
+    crate::verify::verify_legacy_signature(&address, "foo", &attacker_sig),
     Verification::Invalid(Error::PublicKeyMismatch)
   ));
   assert!(matches!(
-    crate::verify::verify_legacy_encoded(&addr(LEGACY_ADDRESS), "foo", &attacker_encoded),
+    crate::verify::verify_legacy(&addr(LEGACY_ADDRESS), "foo", &attacker_encoded),
     Verification::Invalid(Error::PublicKeyMismatch)
   ));
 
   // Non-P2PKH addresses are unsupported by BIP-137 legacy verification.
   assert!(matches!(
-    crate::verify::verify_legacy(&segwit_address, "foo", &signature),
+    crate::verify::verify_legacy_signature(&segwit_address, "foo", &signature),
     Verification::Invalid(Error::UnsupportedAddress { .. })
   ));
   assert!(matches!(
-    crate::verify::verify_legacy_encoded(&addr(SEGWIT_ADDRESS), "foo", &encoded),
+    crate::verify::verify_legacy(&addr(SEGWIT_ADDRESS), "foo", &encoded),
     Verification::Invalid(Error::UnsupportedAddress { .. })
   ));
 }
@@ -121,7 +131,7 @@ fn sign_legacy_rejects_mismatched_key_and_unsupported_address() {
 #[test]
 fn legacy_address_rejects_simple_proof() {
   assert!(matches!(
-    crate::verify::verify_simple_encoded(&addr(LEGACY_ADDRESS), "", "AkcwRAIgM2gBAQqvZX15ZiysmKmQpDrG83avLIT492QBzLnQIxYCIBaTpOaD20qRlEylyxFSeEA2ba9YOixpX8z46TSDtS40ASECx/EgAxlkQpQ9hYjgGu6EBCPMVPwVIVJqO4XCsMvViHI="),
+    crate::verify::verify_simple(&addr(LEGACY_ADDRESS), "", "AkcwRAIgM2gBAQqvZX15ZiysmKmQpDrG83avLIT492QBzLnQIxYCIBaTpOaD20qRlEylyxFSeEA2ba9YOixpX8z46TSDtS40ASECx/EgAxlkQpQ9hYjgGu6EBCPMVPwVIVJqO4XCsMvViHI="),
     Verification::Invalid(Error::SimpleFormatUnsupported { .. })
   ));
 }
@@ -147,7 +157,7 @@ fn legacy_and_v0_opcode_limit_is_enforced() {
       .unwrap()
       .unsigned_tx;
     tx.input[0].witness = Witness::from_slice(&[script.as_bytes().to_vec()]);
-    let result = verify_full(&p2wsh, "foo", &tx);
+    let result = verify_transaction(&p2wsh, "foo", &tx);
     if within_limit {
       assert!(
         matches!(result, Verification::Inconclusive),
@@ -166,7 +176,7 @@ fn legacy_and_v0_opcode_limit_is_enforced() {
       .unwrap()
       .unsigned_tx;
     tx.input[0].script_sig = push_only_script(&script);
-    let result = verify_full(&p2sh, "foo", &tx);
+    let result = verify_transaction(&p2sh, "foo", &tx);
     if within_limit {
       assert!(
         matches!(result, Verification::Inconclusive),
@@ -186,55 +196,64 @@ fn legacy_and_nested_spends_enforce_consensus_structure() {
   let legacy_address = Address::from_str(P2SH_MULTISIG_2OF2_ADDRESS)
     .unwrap()
     .assume_checked();
-  let mut legacy = crate::sign::sign_full(
-    &legacy_address,
-    "foo",
-    &[
-      PrivateKey::from_wif(P2SH_MULTISIG_2OF2_PRIVATE_KEY_1).unwrap(),
-      PrivateKey::from_wif(P2SH_MULTISIG_2OF2_PRIVATE_KEY_2).unwrap(),
-    ],
-    Some(&ScriptBuf::from_hex(P2SH_MULTISIG_2OF2_REDEEM_SCRIPT).unwrap()),
+  let mut legacy = Transaction::try_from(
+    crate::sign::sign_full(
+      &legacy_address,
+      "foo",
+      &[
+        PrivateKey::from_wif(P2SH_MULTISIG_2OF2_PRIVATE_KEY_1).unwrap(),
+        PrivateKey::from_wif(P2SH_MULTISIG_2OF2_PRIVATE_KEY_2).unwrap(),
+      ],
+      Some(&ScriptBuf::from_hex(P2SH_MULTISIG_2OF2_REDEEM_SCRIPT).unwrap()),
+    )
+    .unwrap(),
   )
   .unwrap();
   legacy.input[0].witness.push([1]);
   assert!(matches!(
-    verify_full(&legacy_address, "foo", &legacy),
+    verify_transaction(&legacy_address, "foo", &legacy),
     Verification::Invalid(Error::InvalidWitness)
   ));
 
   let nested_address = Address::from_str(NESTED_SEGWIT_ADDRESS)
     .unwrap()
     .assume_checked();
-  let mut nested = crate::sign::sign_full(
-    &nested_address,
-    "foo",
-    &[PrivateKey::from_wif(NESTED_SEGWIT_WIF_PRIVATE_KEY).unwrap()],
-    None,
+  let mut nested = Transaction::try_from(
+    crate::sign::sign_full(
+      &nested_address,
+      "foo",
+      &[PrivateKey::from_wif(NESTED_SEGWIT_WIF_PRIVATE_KEY).unwrap()],
+      None,
+    )
+    .unwrap(),
   )
   .unwrap();
   // Without the redeem script in its scriptSig, the spend is bare P2SH, which
   // takes no witness.
   nested.input[0].script_sig = ScriptBuf::new();
   assert!(matches!(
-    verify_full(&nested_address, "foo", &nested),
+    verify_transaction(&nested_address, "foo", &nested),
     Verification::Invalid(Error::InvalidWitness)
   ));
 
   // P2PKH takes no witness, and exactly a signature and key in its scriptSig.
   let p2pkh_address = Address::from_str(LEGACY_ADDRESS).unwrap().assume_checked();
-  let p2pkh = crate::sign::sign_full(
-    &p2pkh_address,
-    "foo",
-    &[PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap()],
-    None,
+  let p2pkh = Transaction::try_from(
+    crate::sign::sign_full(
+      &p2pkh_address,
+      "foo",
+      &[PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap()],
+      None,
+    )
+    .unwrap(),
   )
   .unwrap();
-  assert_valid(verify_full(&p2pkh_address, "foo", &p2pkh));
+  assert_valid(verify_transaction(&p2pkh_address, "foo", &p2pkh));
 
   let mut with_witness = p2pkh.clone();
   with_witness.input[0].witness.push([1]);
   assert!(matches!(
-    verify_full(&p2pkh_address, "foo", &with_witness),
+    verify_transaction(&p2pkh_address, "foo", &with_witness),
     Verification::Invalid(Error::InvalidWitness)
   ));
 
@@ -247,7 +266,7 @@ fn legacy_and_nested_spends_enforce_consensus_structure() {
     .push_slice(push_bytes(&signature))
     .into_script();
   assert!(matches!(
-    verify_full(&p2pkh_address, "foo", &signature_only),
+    verify_transaction(&p2pkh_address, "foo", &signature_only),
     Verification::Invalid(Error::InvalidWitness)
   ));
 }
@@ -267,7 +286,7 @@ fn witness_spends_enforce_consensus_structure() {
   .unwrap()
   .unsigned_tx;
   assert!(matches!(
-    verify_full(&address, "foo", &to_sign),
+    verify_transaction(&address, "foo", &to_sign),
     Verification::Invalid(Error::InvalidWitness)
   ));
 
@@ -275,20 +294,23 @@ fn witness_spends_enforce_consensus_structure() {
   let address = Address::from_str(NESTED_SEGWIT_ADDRESS)
     .unwrap()
     .assume_checked();
-  let mut nested = crate::sign::sign_full(
-    &address,
-    "foo",
-    &[PrivateKey::from_wif(NESTED_SEGWIT_WIF_PRIVATE_KEY).unwrap()],
-    None,
+  let mut nested = Transaction::try_from(
+    crate::sign::sign_full(
+      &address,
+      "foo",
+      &[PrivateKey::from_wif(NESTED_SEGWIT_WIF_PRIVATE_KEY).unwrap()],
+      None,
+    )
+    .unwrap(),
   )
   .unwrap();
-  assert_valid(verify_full(&address, "foo", &nested));
+  assert_valid(verify_transaction(&address, "foo", &nested));
 
   let mut script_sig = vec![opcodes::OP_0.to_u8()];
   script_sig.extend_from_slice(nested.input[0].script_sig.as_bytes());
   nested.input[0].script_sig = ScriptBuf::from_bytes(script_sig);
   assert!(matches!(
-    verify_full(&address, "foo", &nested),
+    verify_transaction(&address, "foo", &nested),
     Verification::Invalid(Error::ToSignInvalid)
   ));
 
@@ -303,7 +325,7 @@ fn witness_spends_enforce_consensus_structure() {
   ] {
     let mut tampered = to_sign.clone();
     tampered.input[0].witness = Witness::from_slice(&witness);
-    let result = verify_full(&address, "foo", &tampered);
+    let result = verify_transaction(&address, "foo", &tampered);
     if empty_signature {
       assert!(
         matches!(

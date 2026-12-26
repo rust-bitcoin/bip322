@@ -1,11 +1,11 @@
 //! Opt-in helpers for non-standard wallet message-signing formats.
 //!
-//! BIP-322 v2.2.0 is strict: simple proofs only work for native SegWit
-//! addresses, full proofs are full transactions, and legacy (BIP-137) proofs
-//! are restricted to P2PKH addresses with recovery flags `27..=34`. The core
-//! verifiers ([`crate::verify_simple`], [`crate::verify_full`],
-//! [`crate::verify_legacy`], etc.) enforce those rules and never fall back to
-//! wallet-specific formats.
+//! BIP-322 v2.2.0 is strict: simple signatures only work for native SegWit
+//! addresses without timelocks, full signatures are full transactions, and
+//! legacy (BIP-137) signatures are restricted to P2PKH addresses with recovery
+//! flags `27..=34`. The core verifiers ([`crate::verify`],
+//! [`crate::verify_simple`], [`crate::verify_full`], [`crate::verify_legacy`])
+//! enforce those rules and never fall back to wallet-specific formats.
 //!
 //! Real-world wallets do not always follow the spec:
 //! - **Xverse** `signMessage` with `protocol: "BIP322"` on a P2SH-P2WPKH
@@ -29,17 +29,34 @@ use bitcoin::secp256k1::ecdsa::{RecoverableSignature, RecoveryId};
 /// of Base64 leaves generous headroom without allocating large buffers.
 const MAX_P2SH_SIMPLE_ENCODED_SIZE: usize = 1024;
 
-/// Upgrades a non-standard 2-item P2SH-P2WPKH witness (`[ecdsa_sig, pubkey]`,
-/// such as the one Xverse emits for `3...` addresses with `protocol:
-/// "BIP322"`) into a spec-compliant [`Proof::Full`] transaction.
+/// Decodes a Base64-encoded (unprefixed or `smp`-prefixed) non-standard
+/// P2SH-P2WPKH simple witness (such as Xverse `signMessage` output with
+/// `protocol: "BIP322"` on a `3...` address) and upgrades it to a
+/// spec-compliant [`Proof::Full`].
+///
+/// The returned proof formats with the canonical `ful` prefix via
+/// `.to_string()`. This performs structural checks only — call
+/// [`Proof::verify`] or [`verify_p2sh_simple`] to verify the signature.
+pub fn upgrade_p2sh_simple_to_full(
+  address: &Address,
+  message: impl AsRef<[u8]>,
+  signature: &str,
+) -> Result<Proof> {
+  let witness = decode_p2sh_simple_witness(signature)?;
+  upgrade_p2sh_simple_witness_to_full(address, message, &witness)
+}
+
+/// Upgrades a decoded non-standard 2-item P2SH-P2WPKH [`Witness`]
+/// (`[ecdsa_sig, pubkey]`) into a spec-compliant [`Proof::Full`] transaction.
 ///
 /// Derives the P2WPKH redeem script from the compressed public key in
 /// `witness[1]`, checks its P2SH hash against `address`, sets `scriptSig` to
 /// push that redeem script, and builds the `to_sign` transaction.
 ///
 /// This performs structural checks only — it does not verify the ECDSA
-/// signature. Call [`verify_full`] or [`verify_p2sh_simple`] to verify it.
-pub fn upgrade_p2sh_simple_to_full(
+/// signature. Call [`Proof::verify`] or [`verify_p2sh_simple_witness`] to
+/// verify it.
+pub fn upgrade_p2sh_simple_witness_to_full(
   address: &Address,
   message: impl AsRef<[u8]>,
   witness: &Witness,
@@ -76,76 +93,39 @@ pub fn upgrade_p2sh_simple_to_full(
   Ok(Proof::Full(to_sign))
 }
 
-/// Decodes a Base64-encoded (unprefixed or `smp`-prefixed) non-standard
-/// P2SH-P2WPKH simple witness and upgrades it to a spec-compliant
-/// [`Proof::Full`]. The returned proof formats with the standard `ful` prefix
-/// via `.to_string()`.
-pub fn upgrade_p2sh_simple_encoded_to_full(
-  address: &Address,
-  message: impl AsRef<[u8]>,
-  signature: &str,
-) -> Result<Proof> {
-  let witness = decode_p2sh_simple_witness(signature)?;
-  upgrade_p2sh_simple_to_full(address, message, &witness)
-}
-
-/// Verifies a non-standard 2-item P2SH-P2WPKH witness (`[ecdsa_sig, pubkey]`)
-/// against a P2SH address by upgrading it to a Full proof and running strict
-/// BIP-322 full verification.
-pub fn verify_p2sh_simple(
-  address: &Address,
-  message: impl AsRef<[u8]>,
-  witness: &Witness,
-) -> Verification {
-  match upgrade_p2sh_simple_to_full(address, &message, witness) {
-    Ok(Proof::Full(to_sign)) => verify_full(address, message, &to_sign),
-    Ok(_) => unreachable!("upgrade_p2sh_simple_to_full always returns Proof::Full"),
-    Err(error) => Verification::Invalid(error),
-  }
-}
-
 /// Verifies a Base64-encoded (unprefixed or `smp`-prefixed) non-standard
 /// P2SH-P2WPKH simple witness — for example Xverse `signMessage` output with
 /// `protocol: "BIP322"` on a `3...` address.
-pub fn verify_p2sh_simple_encoded(
+pub fn verify_p2sh_simple(
   address: &Address,
   message: impl AsRef<[u8]>,
   signature: &str,
 ) -> Verification {
   match decode_p2sh_simple_witness(signature) {
-    Ok(witness) => verify_p2sh_simple(address, message, &witness),
+    Ok(witness) => verify_p2sh_simple_witness(address, message, &witness),
     Err(error) => Verification::Invalid(error),
   }
 }
 
-/// Verifies a BIP-137 ECDSA signature (65 raw bytes) across all BIP-137 header
-/// flag ranges and their matching address types:
-///
-/// - `27..=30`: uncompressed P2PKH (`1...`)
-/// - `31..=34`: compressed P2PKH (`1...`)
-/// - `35..=38`: P2SH-P2WPKH (`3...`, used by Electrum and some wallets)
-/// - `39..=42`: P2WPKH (`bc1q...`)
-///
-/// The header range must match the address type, and the recovered public key
-/// must hash to `address`. Never returns [`Verification::Inconclusive`].
-///
-/// Implemented directly over `secp256k1` recovery because rust-bitcoin's
-/// `MessageSignature` only models `27..=34` and would corrupt flags `35..=42`.
-pub fn verify_bip137(
+/// Verifies a decoded non-standard 2-item P2SH-P2WPKH [`Witness`]
+/// (`[ecdsa_sig, pubkey]`) against a P2SH address by upgrading it to a Full
+/// proof and running strict BIP-322 full verification.
+pub fn verify_p2sh_simple_witness(
   address: &Address,
   message: impl AsRef<[u8]>,
-  signature: &[u8],
+  witness: &Witness,
 ) -> Verification {
-  match verify_bip137_checked(address, message.as_ref(), signature) {
-    Ok(()) => Verification::valid(),
+  match upgrade_p2sh_simple_witness_to_full(address, &message, witness) {
+    Ok(Proof::Full(to_sign)) => verify_transaction(address, message, &to_sign),
+    Ok(_) => unreachable!("upgrade_p2sh_simple_witness_to_full always returns Proof::Full"),
     Err(error) => Verification::Invalid(error),
   }
 }
 
-/// Verifies a Base64-encoded BIP-137 ECDSA signature across header flags
-/// `27..=42` (see [`verify_bip137`]). Useful for Xverse `signMessage` default
-/// / `protocol: "ECDSA"` output on payment addresses.
-pub fn verify_bip137_encoded(
+/// Verifies a Base64-encoded BIP-137 ECDSA signature across all BIP-137 header
+/// flag ranges (`27..=42`, see [`verify_bip137_bytes`]). Useful for Xverse
+/// `signMessage` default / `protocol: "ECDSA"` output on payment addresses.
+pub fn verify_bip137(
   address: &Address,
   message: impl AsRef<[u8]>,
   signature: &str,
@@ -170,83 +150,101 @@ pub fn verify_bip137_encoded(
     Err(error) => return Verification::Invalid(error),
   };
 
-  verify_bip137(address, message, &bytes)
+  verify_bip137_bytes(address, message, &bytes)
 }
 
-/// Auto-detects a signature format and verifies it, accepting non-standard
+/// Verifies a raw 65-byte BIP-137 ECDSA signature across all BIP-137 header
+/// flag ranges and their matching address types:
+///
+/// - `27..=30`: uncompressed P2PKH (`1...`)
+/// - `31..=34`: compressed P2PKH (`1...`)
+/// - `35..=38`: P2SH-P2WPKH (`3...`, used by Xverse default and Electrum)
+/// - `39..=42`: P2WPKH (`bc1q...`)
+///
+/// The header range must match the address type, and the recovered public key
+/// must hash to `address`. Never returns [`Verification::Inconclusive`].
+///
+/// Implemented directly over `secp256k1` recovery because rust-bitcoin's
+/// `MessageSignature` only models `27..=34` and would corrupt flags `35..=42`.
+pub fn verify_bip137_bytes(
+  address: &Address,
+  message: impl AsRef<[u8]>,
+  signature: &[u8],
+) -> Verification {
+  match verify_bip137_checked(address, message.as_ref(), signature) {
+    Ok(()) => Verification::valid(),
+    Err(error) => Verification::Invalid(error),
+  }
+}
+
+/// Auto-detects a signature variant and verifies it, accepting non-standard
 /// wallet formats in addition to standard BIP-322 / BIP-137 P2PKH.
 ///
 /// Detection is deterministic by structure and never retries on specific
 /// verification errors:
 /// - Explicit `smp`, `ful`, `pof` prefixes are verified strictly as that
 ///   BIP-322 variant (no fallback to non-standard formats).
-/// - Unprefixed: PSBT magic -> Proof of Funds; exact `Transaction` -> Full;
-///   65 bytes with a BIP-137 flag (`27..=42`) -> [`Variant::Legacy`] (via
-///   [`verify_bip137`]); otherwise witness -> Simple (using
-///   [`verify_p2sh_simple`] for 2-item witnesses on P2SH addresses, and strict
-///   [`verify_simple`] otherwise).
+/// - Unprefixed: PSBT magic -> Proof of Funds; 65 bytes with a BIP-137 flag
+///   (`27..=42`) -> [`Variant::Legacy`] (via [`verify_bip137_bytes`]); exact
+///   `Transaction` -> Full; otherwise witness -> Simple (using
+///   [`verify_p2sh_simple_witness`] for 2-item witnesses on P2SH addresses,
+///   and strict [`verify_witness`] otherwise).
 ///
 /// Returns `(detected_variant, verdict)`. [`Variant::Legacy`] is reported for
 /// all BIP-137 ECDSA signatures (including SegWit flags `35..=42`), and
 /// [`Variant::Simple`] is reported for non-standard P2SH simple witnesses.
 ///
-/// For standard-only verification, use [`crate::verify_encoded`].
-pub fn verify_encoded(
+/// For standard-only verification, use [`crate::verify`].
+pub fn verify(
   address: &Address,
   message: impl AsRef<[u8]>,
   signature: &str,
-) -> (Option<Variant>, Verification) {
+) -> (Variant, Verification) {
   if signature.starts_with(SIMPLE_SIGNATURE_PREFIX)
     || signature.starts_with(FULL_SIGNATURE_PREFIX)
     || signature.starts_with(POF_SIGNATURE_PREFIX)
   {
-    return crate::verify_encoded(address, message, signature);
+    return crate::verify(address, message, signature);
   }
 
   if signature.len() <= MAX_POF_ENCODED_SIZE {
     if let Ok(bytes) = general_purpose::STANDARD.decode(signature) {
       if bytes.starts_with(b"psbt\xff") {
         return (
-          Some(Variant::ProofOfFunds),
-          verify_pof_encoded(address, message, signature),
+          Variant::ProofOfFunds,
+          verify_pof(address, message, signature),
         );
       }
 
       if bytes.len() == 65 && (27..=42).contains(&bytes[0]) {
         return (
-          Some(Variant::Legacy),
-          verify_bip137(address, message, &bytes),
+          Variant::Legacy,
+          verify_bip137_bytes(address, message, &bytes),
         );
       }
 
       if verify::is_exact_transaction(&bytes) {
-        return (
-          Some(Variant::Full),
-          verify_full_encoded(address, message, signature),
-        );
+        return (Variant::Full, verify_full(address, message, signature));
       }
 
       return match verify::decode::decode_witness_bytes(address, &bytes) {
         Ok(Some(witness)) => {
           let verdict = if address.script_pubkey().is_p2sh() && witness.len() == 2 {
-            verify_p2sh_simple(address, message, &witness)
+            verify_p2sh_simple_witness(address, message, &witness)
           } else {
-            verify_simple(address, message, &witness)
+            verify_witness(address, message, &witness)
           };
-          (Some(Variant::Simple), verdict)
+          (Variant::Simple, verdict)
         }
-        Ok(None) => (Some(Variant::Simple), Verification::Inconclusive),
-        Err(error) => (Some(Variant::Simple), Verification::Invalid(error)),
+        Ok(None) => (Variant::Simple, Verification::Inconclusive),
+        Err(error) => (Variant::Simple, Verification::Invalid(error)),
       };
     }
   }
 
   // Malformed base64 or oversized text: report through the strict simple
   // decoder for consistent errors.
-  (
-    Some(Variant::Simple),
-    verify_simple_encoded(address, message, signature),
-  )
+  (Variant::Simple, verify_simple(address, message, signature))
 }
 
 fn verify_bip137_checked(address: &Address, message: &[u8], signature: &[u8]) -> Result<()> {

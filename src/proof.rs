@@ -86,6 +86,38 @@ impl Proof {
     }
   }
 
+  /// Borrows the inner [`Witness`] if this is [`Proof::Simple`].
+  pub fn as_witness(&self) -> Option<&Witness> {
+    match self {
+      Proof::Simple(witness) => Some(witness),
+      _ => None,
+    }
+  }
+
+  /// Borrows the inner `to_sign` [`Transaction`] if this is [`Proof::Full`].
+  pub fn as_transaction(&self) -> Option<&Transaction> {
+    match self {
+      Proof::Full(to_sign) => Some(to_sign),
+      _ => None,
+    }
+  }
+
+  /// Borrows the inner finalized [`Psbt`] if this is [`Proof::ProofOfFunds`].
+  pub fn as_psbt(&self) -> Option<&Psbt> {
+    match self {
+      Proof::ProofOfFunds(psbt) => Some(psbt),
+      _ => None,
+    }
+  }
+
+  /// Borrows the inner [`MessageSignature`] if this is [`Proof::Legacy`].
+  pub fn as_legacy(&self) -> Option<&MessageSignature> {
+    match self {
+      Proof::Legacy(signature) => Some(signature),
+      _ => None,
+    }
+  }
+
   /// Encodes the proof to its canonical Base64 string representation:
   /// prefixed with `smp`/`ful`/`pof` for those variants, and standard Base64
   /// without a prefix for [`Variant::Legacy`]. Identical to [`fmt::Display`].
@@ -125,7 +157,7 @@ impl Proof {
   /// To require a specific variant regardless of payload structure, use
   /// [`Proof::from_base64_for_variant`]. To verify directly without parsing
   /// into a `Proof` (preserving address-specific `Inconclusive` results for
-  /// over-limit witnesses), use [`crate::verify_encoded`].
+  /// over-limit witnesses), use [`crate::verify`].
   pub fn from_base64(encoded: &str) -> Result<Self> {
     for variant in [Variant::Simple, Variant::Full, Variant::ProofOfFunds] {
       if variant
@@ -230,10 +262,10 @@ impl Proof {
   /// exist and are unspent on-chain.
   pub fn verify(&self, address: &Address, message: impl AsRef<[u8]>) -> Verification {
     match self {
-      Proof::Simple(witness) => verify_simple(address, message, witness),
-      Proof::Full(to_sign) => verify_full(address, message, to_sign),
-      Proof::ProofOfFunds(psbt) => verify_pof(address, message, psbt),
-      Proof::Legacy(signature) => verify_legacy(address, message, signature),
+      Proof::Simple(witness) => verify_witness(address, message, witness),
+      Proof::Full(to_sign) => verify_transaction(address, message, to_sign),
+      Proof::ProofOfFunds(psbt) => verify_psbt(address, message, psbt),
+      Proof::Legacy(signature) => verify_legacy_signature(address, message, signature),
     }
   }
 }

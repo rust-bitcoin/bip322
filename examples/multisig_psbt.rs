@@ -6,7 +6,7 @@ use {
   base64::{engine::general_purpose, Engine},
   bip322::{
     create_bip322_psbt, detect_bip322_psbt, finalize_bip322_psbt, sign_bip322_psbt_input,
-    verify_full_encoded, Proof,
+    verify_full, Proof,
   },
   bitcoin::{psbt::Psbt, Address, Network, PrivateKey, ScriptBuf},
   std::str::FromStr,
@@ -37,7 +37,7 @@ fn cosigner_sign(request: &str, wif: &str) -> String {
 }
 
 fn main() {
-  let address: Address = Address::from_str(ADDRESS)
+  let address = Address::from_str(ADDRESS)
     .unwrap()
     .require_network(Network::Bitcoin)
     .unwrap();
@@ -65,8 +65,9 @@ fn main() {
   }
 
   let proof: Proof = finalize_bip322_psbt(combined.unwrap()).unwrap();
-  println!("signature: {proof}");
+  let signature = proof.to_string(); // "ful..."
+  println!("signature: {signature}");
 
-  assert!(verify_full_encoded(&address, MESSAGE, &proof.to_string()).is_valid());
+  assert!(verify_full(&address, MESSAGE, &signature).is_valid());
   println!("verified");
 }

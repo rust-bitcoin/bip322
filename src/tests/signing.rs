@@ -6,7 +6,7 @@ use pretty_assertions::assert_eq;
 #[test]
 fn simple_sign_taproot() {
   assert_eq!(
-    crate::sign::sign_simple_encoded(&addr(TAPROOT_ADDRESS), "Hello World", &[pk(WIF_PRIVATE_KEY)], None).unwrap(),
+    crate::sign::sign_simple(&addr(TAPROOT_ADDRESS), "Hello World", &[pk(WIF_PRIVATE_KEY)], None).unwrap().to_string(),
     "smpAUHd69PrJQEv+oKTfZ8l+WROBHuy9HKrbFCJu7U1iK2iiEy1vMU5EfMtjc+VSHM7aU0SDbak5IUZRVno2P5mjSafAQ=="
   );
 }
@@ -14,27 +14,25 @@ fn simple_sign_taproot() {
 #[cfg(feature = "rand")]
 #[test]
 fn taproot_signing_uses_aux_randomness() {
-  let first = crate::sign::sign_simple_encoded(
+  let first = crate::sign::sign_simple(
     &addr(TAPROOT_ADDRESS),
     "Hello World",
     &[pk(WIF_PRIVATE_KEY)],
     None,
   )
-  .unwrap();
-  let second = crate::sign::sign_simple_encoded(
+  .unwrap()
+  .to_string();
+  let second = crate::sign::sign_simple(
     &addr(TAPROOT_ADDRESS),
     "Hello World",
     &[pk(WIF_PRIVATE_KEY)],
     None,
   )
-  .unwrap();
+  .unwrap()
+  .to_string();
   assert_ne!(first, second);
-  assert_valid(verify_simple_encoded(
-    &addr(TAPROOT_ADDRESS),
-    "Hello World",
-    &first,
-  ));
-  assert_valid(verify_simple_encoded(
+  assert_valid(verify_simple(&addr(TAPROOT_ADDRESS), "Hello World", &first));
+  assert_valid(verify_simple(
     &addr(TAPROOT_ADDRESS),
     "Hello World",
     &second,
@@ -47,12 +45,12 @@ fn taproot_signing_uses_aux_randomness() {
   sign_bip322_psbt_input(&mut psbt_a, &private_key, 0).unwrap();
   sign_bip322_psbt_input(&mut psbt_b, &private_key, 0).unwrap();
   assert_ne!(psbt_a.inputs[0].tap_key_sig, psbt_b.inputs[0].tap_key_sig);
-  assert_valid(verify_full_encoded(
+  assert_valid(verify_full(
     &addr(TAPROOT_ADDRESS),
     "Hello World",
     &finalize_bip322_psbt(psbt_a).unwrap().to_string(),
   ));
-  assert_valid(verify_full_encoded(
+  assert_valid(verify_full(
     &addr(TAPROOT_ADDRESS),
     "Hello World",
     &finalize_bip322_psbt(psbt_b).unwrap().to_string(),
@@ -70,74 +68,78 @@ fn taproot_signing_uses_aux_randomness() {
 
 #[test]
 fn roundtrip_taproot_simple() {
-  assert_valid(crate::verify::verify_simple_encoded(
+  assert_valid(crate::verify::verify_simple(
     &addr(TAPROOT_ADDRESS),
     "Hello World",
-    &crate::sign::sign_simple_encoded(
+    &crate::sign::sign_simple(
       &addr(TAPROOT_ADDRESS),
       "Hello World",
       &[pk(WIF_PRIVATE_KEY)],
       None,
     )
-    .unwrap(),
+    .unwrap()
+    .to_string(),
   ));
 }
 
 #[test]
 fn roundtrip_taproot_full() {
-  assert_valid(crate::verify::verify_full_encoded(
+  assert_valid(crate::verify::verify_full(
     &addr(TAPROOT_ADDRESS),
     "Hello World",
-    &crate::sign::sign_full_encoded(
+    &crate::sign::sign_full(
       &addr(TAPROOT_ADDRESS),
       "Hello World",
       &[pk(WIF_PRIVATE_KEY)],
       None,
     )
-    .unwrap(),
+    .unwrap()
+    .to_string(),
   ));
 }
 
 #[test]
 fn simple_sign_p2wpkh() {
   assert_eq!(
-    crate::sign::sign_simple_encoded(&addr(SEGWIT_ADDRESS), "Hello World", &[pk(WIF_PRIVATE_KEY)], None).unwrap(),
+    crate::sign::sign_simple(&addr(SEGWIT_ADDRESS), "Hello World", &[pk(WIF_PRIVATE_KEY)], None).unwrap().to_string(),
     "smpAkgwRQIhAOzyynlqt93lOKJr+wmmxIens//zPzl9tqIOua93wO6MAiBi5n5EyAcPScOjf1lAqIUIQtr3zKNeavYabHyR8eGhowEhAsfxIAMZZEKUPYWI4BruhAQjzFT8FSFSajuFwrDL1Yhy"
   );
 
   assert_eq!(
-    crate::sign::sign_simple_encoded(&addr(SEGWIT_ADDRESS), "", &[pk(WIF_PRIVATE_KEY)], None).unwrap(),
+    crate::sign::sign_simple(&addr(SEGWIT_ADDRESS), "", &[pk(WIF_PRIVATE_KEY)], None).unwrap().to_string(),
     "smpAkgwRQIhAPkJ1Q4oYS0htvyuSFHLxRQpFAY56b70UvE7Dxazen0ZAiAtZfFz1S6T6I23MWI2lK/pcNTWncuyL8UL+oMdydVgzAEhAsfxIAMZZEKUPYWI4BruhAQjzFT8FSFSajuFwrDL1Yhy"
   );
 }
 
 #[test]
 fn roundtrip_p2wpkh_simple() {
-  assert_valid(crate::verify::verify_simple_encoded(
+  assert_valid(crate::verify::verify_simple(
     &addr(SEGWIT_ADDRESS),
     "Hello World",
-    &crate::sign::sign_simple_encoded(
+    &crate::sign::sign_simple(
       &addr(SEGWIT_ADDRESS),
       "Hello World",
       &[pk(WIF_PRIVATE_KEY)],
       None,
     )
-    .unwrap(),
+    .unwrap()
+    .to_string(),
   ));
 }
 
 #[test]
 fn roundtrip_p2wpkh_full() {
-  assert_valid(crate::verify::verify_full_encoded(
+  assert_valid(crate::verify::verify_full(
     &addr(SEGWIT_ADDRESS),
     "Hello World",
-    &crate::sign::sign_full_encoded(
+    &crate::sign::sign_full(
       &addr(SEGWIT_ADDRESS),
       "Hello World",
       &[pk(WIF_PRIVATE_KEY)],
       None,
     )
-    .unwrap(),
+    .unwrap()
+    .to_string(),
   ));
 }
 
@@ -161,60 +163,63 @@ fn adding_aux_randomness_roundtrips() {
     create_message_signature_taproot(&to_sign, &private_key, &prevouts, 0, Some(aux_rand)).unwrap();
 
   assert!(matches!(
-    verify_simple(&address, message, &witness),
+    verify_witness(&address, message, &witness),
     Verification::Valid { .. }
   ));
 }
 
 #[test]
 fn roundtrip_p2wsh_2of2_simple() {
-  assert_valid(crate::verify::verify_simple_encoded(
+  assert_valid(crate::verify::verify_simple(
     &addr(P2WSH_2OF2_ADDRESS),
     P2WSH_2OF2_MESSAGE,
-    &crate::sign::sign_simple_encoded(
+    &crate::sign::sign_simple(
       &addr(P2WSH_2OF2_ADDRESS),
       P2WSH_2OF2_MESSAGE,
       &[pk(P2WSH_2OF2_PRIVATE_KEY_1), pk(P2WSH_2OF2_PRIVATE_KEY_2)],
       Some(&ScriptBuf::from_hex(P2WSH_2OF2_WITNESS_SCRIPT).unwrap()),
     )
-    .unwrap(),
+    .unwrap()
+    .to_string(),
   ));
 }
 
 #[test]
 fn roundtrip_p2wsh_2of2_shuffled_keys() {
-  assert_valid(crate::verify::verify_simple_encoded(
+  assert_valid(crate::verify::verify_simple(
     &addr(P2WSH_2OF2_ADDRESS),
     P2WSH_2OF2_MESSAGE,
-    &crate::sign::sign_simple_encoded(
+    &crate::sign::sign_simple(
       &addr(P2WSH_2OF2_ADDRESS),
       P2WSH_2OF2_MESSAGE,
       &[pk(P2WSH_2OF2_PRIVATE_KEY_2), pk(P2WSH_2OF2_PRIVATE_KEY_1)],
       Some(&ScriptBuf::from_hex(P2WSH_2OF2_WITNESS_SCRIPT).unwrap()),
     )
-    .unwrap(),
+    .unwrap()
+    .to_string(),
   ));
 }
 
 #[test]
 fn roundtrip_p2pkh_full() {
-  assert_valid(crate::verify::verify_full_encoded(
+  assert_valid(crate::verify::verify_full(
     &addr(LEGACY_ADDRESS),
     "Hello World",
-    &crate::sign::sign_full_encoded(
+    &crate::sign::sign_full(
       &addr(LEGACY_ADDRESS),
       "Hello World",
       &[pk(WIF_PRIVATE_KEY)],
       None,
     )
-    .unwrap(),
+    .unwrap()
+    .to_string(),
   ));
 }
 
 #[test]
 fn single_sig_rejects_extra_keys() {
   assert!(matches!(
-    crate::sign::sign_simple_encoded(
+    crate::sign::sign_simple(
       &addr(SEGWIT_ADDRESS),
       "foo",
       &[pk(WIF_PRIVATE_KEY), pk(WIF_PRIVATE_KEY)],
@@ -291,14 +296,14 @@ fn mismatched_keys_rejected_for_all_address_types() {
         "{address}: got {result:?}"
       );
 
-      assert_valid(verify_full(
+      assert_valid(verify_transaction(
         &address,
         "foo",
         &sign_full_unchecked(&address, "foo", &k1),
       ));
 
       // The same proof signed with the wrong key, bypassing the signers' check.
-      let result = verify_full(&address, "foo", &sign_full_unchecked(&address, "foo", &k2));
+      let result = verify_transaction(&address, "foo", &sign_full_unchecked(&address, "foo", &k2));
       let rejected = match address.address_type() {
         // A nested signer pushes its own redeem script, which the address
         // does not commit to.
@@ -321,7 +326,7 @@ fn mismatched_keys_rejected_for_all_address_types() {
 #[test]
 fn multisig_rejects_duplicate_signer() {
   assert!(matches!(
-    crate::sign::sign_simple_encoded(
+    crate::sign::sign_simple(
       &addr(P2WSH_2OF2_ADDRESS),
       "foo",
       &[pk(P2WSH_2OF2_PRIVATE_KEY_1), pk(P2WSH_2OF2_PRIVATE_KEY_1)],
@@ -336,7 +341,7 @@ fn sign_rejects_no_private_keys() {
   let keys: &[PrivateKey] = &[];
 
   assert!(matches!(
-    crate::sign::sign_simple_encoded(&addr(SEGWIT_ADDRESS), "foo", keys, None),
+    crate::sign::sign_simple(&addr(SEGWIT_ADDRESS), "foo", keys, None),
     Err(Error::NoPrivateKeys)
   ));
 }
@@ -344,7 +349,7 @@ fn sign_rejects_no_private_keys() {
 #[test]
 fn sign_p2wsh_rejects_missing_witness_script() {
   assert!(matches!(
-    crate::sign::sign_simple_encoded(
+    crate::sign::sign_simple(
       &addr(P2WSH_2OF2_ADDRESS),
       "foo",
       &[pk(P2WSH_2OF2_PRIVATE_KEY_1), pk(P2WSH_2OF2_PRIVATE_KEY_2)],
@@ -569,7 +574,11 @@ fn p2sh_p2wsh_helper_binds_prevout_and_sets_script_sig() {
   .unwrap();
   assert!(psbt.inputs[0].final_script_sig.is_some());
   psbt.inputs[0].final_script_witness = Some(witness);
-  assert_valid(verify_full(&address, "foo", &psbt.extract_tx().unwrap()));
+  assert_valid(verify_transaction(
+    &address,
+    "foo",
+    &psbt.extract_tx().unwrap(),
+  ));
 }
 
 #[test]
@@ -620,7 +629,11 @@ fn p2sh_multisig_helper_binds_prevout_and_sets_script_sig() {
   .unwrap();
   assert!(witness.is_empty());
   assert!(psbt.inputs[0].final_script_sig.is_some());
-  assert_valid(verify_full(&address, "foo", &psbt.extract_tx().unwrap()));
+  assert_valid(verify_transaction(
+    &address,
+    "foo",
+    &psbt.extract_tx().unwrap(),
+  ));
 }
 
 #[test]
@@ -668,7 +681,11 @@ fn p2sh_p2wpkh_helper_binds_prevout_and_sets_script_sig() {
     create_message_signature_p2sh_p2wpkh(&mut psbt, &private_key, &to_spend.output[0], 0).unwrap();
   assert!(psbt.inputs[0].final_script_sig.is_some());
   psbt.inputs[0].final_script_witness = Some(witness);
-  assert_valid(verify_full(&address, "foo", &psbt.extract_tx().unwrap()));
+  assert_valid(verify_transaction(
+    &address,
+    "foo",
+    &psbt.extract_tx().unwrap(),
+  ));
 }
 
 #[test]

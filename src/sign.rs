@@ -68,15 +68,16 @@ impl<'a> SignOptions<'a> {
   }
 }
 
-/// Signs a message in the BIP-137 legacy format and returns the signature.
+/// Signs a message in the BIP-137 legacy format and returns [`Proof::Legacy`].
 ///
-/// Per BIP-322 v2.2.0, legacy signatures are only supported for P2PKH
-/// addresses. `message` may be arbitrary bytes (not restricted to UTF-8).
+/// Per BIP-322 v2.2.0, legacy signatures are restricted to P2PKH addresses.
+/// `message` may be arbitrary bytes (not restricted to UTF-8). Call
+/// `.to_string()` on the returned [`Proof`] for the Base64 encoding.
 pub fn sign_legacy(
   address: &Address,
   message: impl AsRef<[u8]>,
   private_key: &PrivateKey,
-) -> Result<MessageSignature> {
+) -> Result<Proof> {
   if !matches!(address.to_address_data(), AddressData::P2pkh { .. }) {
     return Err(Error::UnsupportedAddress {
       address: address.to_string(),
@@ -94,62 +95,48 @@ pub fn sign_legacy(
 
   let recoverable = secp.sign_ecdsa_recoverable(&msg, &private_key.inner);
 
-  Ok(MessageSignature::new(recoverable, pubkey.compressed))
+  Ok(Proof::Legacy(MessageSignature::new(
+    recoverable,
+    pubkey.compressed,
+  )))
 }
 
-/// Signs a BIP-137 legacy proof and returns its standard Base64 encoding
-/// (65-byte compact recoverable signature, unprefixed).
-pub fn sign_legacy_encoded(
-  address: &Address,
-  message: impl AsRef<[u8]>,
-  private_key: &PrivateKey,
-) -> Result<String> {
-  Ok(general_purpose::STANDARD.encode(sign_legacy(address, message, private_key)?.serialize()))
-}
-
-/// Signs a BIP-322 simple proof and returns the witness.
+/// Signs a BIP-322 simple proof and returns [`Proof::Simple`].
 ///
-/// The simple format is restricted to native SegWit addresses (`P2WPKH`,
-/// `P2WSH`, `P2TR`) and never carries timelocks. Use `witness_script` for
-/// `P2WSH` multisig scripts; pass `None` for single-sig `P2WPKH`/`P2TR`.
+/// The simple variant is restricted to native SegWit addresses (`P2WPKH`,
+/// `P2WSH`, `P2TR`) without timelocks. Use `witness_script` for `P2WSH`
+/// multisig scripts; pass `None` for single-sig `P2WPKH`/`P2TR`. Call
+/// `.to_string()` on the returned [`Proof`] for the canonical `smp`-prefixed
+/// Base64 signature.
 pub fn sign_simple(
   address: &Address,
   message: impl AsRef<[u8]>,
   private_keys: &[PrivateKey],
   witness_script: Option<&ScriptBuf>,
-) -> Result<Witness> {
+) -> Result<Proof> {
   require_simple_format(address)?;
 
-  let tx = sign_full(address, message, private_keys, witness_script)?;
+  let proof = sign_full(address, message, private_keys, witness_script)?;
+  let Proof::Full(tx) = proof else {
+    unreachable!("sign_full always returns Proof::Full");
+  };
 
-  Ok(tx.input[0].witness.clone())
-}
-
-/// Signs a BIP-322 simple proof and returns its Base64 encoding with the `smp`
-/// prefix.
-pub fn sign_simple_encoded(
-  address: &Address,
-  message: impl AsRef<[u8]>,
-  private_keys: &[PrivateKey],
-  witness_script: Option<&ScriptBuf>,
-) -> Result<String> {
-  Ok(Proof::Simple(sign_simple(address, message, private_keys, witness_script)?).to_string())
+  Ok(Proof::Simple(tx.input[0].witness.clone()))
 }
 
 /// Signs a BIP-322 full proof with default timelocks (`nLockTime = 0`,
-/// `nSequence = 0`) and returns the `to_sign` transaction.
+/// `nSequence = 0`) and returns [`Proof::Full`].
 ///
 /// Supports all script types (`P2WPKH`, `P2WSH`, `P2TR`, `P2SH-P2WPKH`,
-/// `P2SH-P2WSH`, `P2SH` multisig, `P2PKH`). For custom timelocks or to pass a
-/// script via [`SignOptions`], use [`sign_full_with_options`]. To get the
-/// encoded string directly, convert with `Proof::from(tx).to_string()` or use
-/// [`sign_full_encoded`].
+/// `P2SH-P2WSH`, `P2SH` multisig, `P2PKH`). For custom timelocks, use
+/// [`sign_full_with_options`]. Call `.to_string()` on the returned [`Proof`]
+/// for the canonical `ful`-prefixed Base64 signature.
 pub fn sign_full(
   address: &Address,
   message: impl AsRef<[u8]>,
   private_keys: &[PrivateKey],
   witness_script: Option<&ScriptBuf>,
-) -> Result<Transaction> {
+) -> Result<Proof> {
   sign_full_with_options(
     address,
     message,
@@ -162,13 +149,13 @@ pub fn sign_full(
 }
 
 /// Signs a BIP-322 full proof with custom [`SignOptions`] (timelocks and/or
-/// witness script) and returns the `to_sign` transaction.
+/// witness script) and returns [`Proof::Full`].
 pub fn sign_full_with_options(
   address: &Address,
   message: impl AsRef<[u8]>,
   private_keys: &[PrivateKey],
   options: SignOptions,
-) -> Result<Transaction> {
+) -> Result<Proof> {
   if private_keys.is_empty() {
     return Err(Error::NoPrivateKeys);
   }
@@ -187,38 +174,23 @@ pub fn sign_full_with_options(
 
   let to_sign = to_sign.extract_tx().context(error::TransactionExtract)?;
   validate_weight(&to_sign)?;
-  Ok(to_sign)
+  Ok(Proof::Full(to_sign))
 }
 
-/// Signs a BIP-322 full proof with default timelocks and returns its Base64
-/// encoding with the `ful` prefix.
-pub fn sign_full_encoded(
-  address: &Address,
-  message: impl AsRef<[u8]>,
-  private_keys: &[PrivateKey],
-  witness_script: Option<&ScriptBuf>,
-) -> Result<String> {
-  Ok(Proof::Full(sign_full(address, message, private_keys, witness_script)?).to_string())
-}
-
-/// Signs a BIP-322 proof of funds with default timelocks and returns the
-/// finalized PSBT.
+/// Signs a BIP-322 proof of funds with default timelocks and returns
+/// [`Proof::ProofOfFunds`].
 ///
 /// `message` must be UTF-8 because BIP-174 / BIP-322 embeds it in the PSBT
 /// global field `PSBT_GLOBAL_GENERIC_SIGNED_MESSAGE` (`0x09`), which is
-/// specified as a UTF-8 string. Use `&[u8]`-accepting [`sign_full`] for binary
-/// non-UTF-8 messages.
-///
-/// Note that the PSBT returned by `sign_pof` also serves as the verifier
-/// input for `verify_pof` (its UTXO fields carry the claimed prevouts), so
-/// keeping them in the proof is intentional.
+/// specified as a UTF-8 string. Call `.to_string()` on the returned [`Proof`]
+/// for the canonical `pof`-prefixed Base64 signature.
 pub fn sign_pof(
   address: &Address,
   message: &str,
   private_keys: &[PrivateKey],
   witness_script: Option<&ScriptBuf>,
   inputs: &[ProofInput],
-) -> Result<Psbt> {
+) -> Result<Proof> {
   sign_pof_with_options(
     address,
     message,
@@ -232,14 +204,14 @@ pub fn sign_pof(
 }
 
 /// Signs a BIP-322 proof of funds with custom [`SignOptions`] (timelocks
-/// and/or challenge witness script) and returns the finalized PSBT.
+/// and/or challenge witness script) and returns [`Proof::ProofOfFunds`].
 pub fn sign_pof_with_options(
   address: &Address,
   message: &str,
   private_keys: &[PrivateKey],
   inputs: &[ProofInput],
   options: SignOptions,
-) -> Result<Psbt> {
+) -> Result<Proof> {
   if private_keys.is_empty() {
     return Err(Error::NoPrivateKeys);
   }
@@ -279,18 +251,5 @@ pub fn sign_pof_with_options(
   }
 
   validate_weight(&to_sign.clone().extract_tx_unchecked_fee_rate())?;
-  Ok(to_sign)
-}
-
-/// Signs a BIP-322 proof of funds and returns its Base64 encoding with the
-/// `pof` prefix. See [`sign_pof`] for UTF-8 and UTXO-set caveats.
-pub fn sign_pof_encoded(
-  address: &Address,
-  message: &str,
-  private_keys: &[PrivateKey],
-  witness_script: Option<&ScriptBuf>,
-  inputs: &[ProofInput],
-) -> Result<String> {
-  let psbt = sign_pof(address, message, private_keys, witness_script, inputs)?;
-  Ok(Proof::ProofOfFunds(psbt).to_string())
+  Ok(Proof::ProofOfFunds(to_sign))
 }

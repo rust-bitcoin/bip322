@@ -4,7 +4,7 @@ use super::*;
 #[test]
 fn simple_verify_rejects_p2sh_p2wpkh() {
   assert!(matches!(
-    crate::verify::verify_simple_encoded(&addr(NESTED_SEGWIT_ADDRESS), "Hello World", "smpAkgwRQIhAMd2wZSY3x0V9Kr/NClochoTXcgDaGl3OObOR17yx3QQAiBVWxqNSS+CKen7bmJTG6YfJjsggQ4Fa2RHKgBKrdQQ+gEhAxa5UDdQCHSQHfKQv14ybcYm1C9y6b12xAuukWzSnS+w"),
+    crate::verify::verify_simple(&addr(NESTED_SEGWIT_ADDRESS), "Hello World", "smpAkgwRQIhAMd2wZSY3x0V9Kr/NClochoTXcgDaGl3OObOR17yx3QQAiBVWxqNSS+CKen7bmJTG6YfJjsggQ4Fa2RHKgBKrdQQ+gEhAxa5UDdQCHSQHfKQv14ybcYm1C9y6b12xAuukWzSnS+w"),
     Verification::Invalid(Error::SimpleFormatUnsupported { .. })
   ));
 }
@@ -12,7 +12,7 @@ fn simple_verify_rejects_p2sh_p2wpkh() {
 #[test]
 fn simple_sign_rejects_p2sh_p2wpkh() {
   assert!(matches!(
-    crate::sign::sign_simple_encoded(
+    crate::sign::sign_simple(
       &addr(NESTED_SEGWIT_ADDRESS),
       "Hello World",
       &[pk(NESTED_SEGWIT_WIF_PRIVATE_KEY)],
@@ -24,25 +24,26 @@ fn simple_sign_rejects_p2sh_p2wpkh() {
 
 #[test]
 fn roundtrip_p2sh_p2wpkh_full() {
-  assert_valid(crate::verify::verify_full_encoded(
+  assert_valid(crate::verify::verify_full(
     &addr(NESTED_SEGWIT_ADDRESS),
     "Hello World",
-    &crate::sign::sign_full_encoded(
+    &crate::sign::sign_full(
       &addr(NESTED_SEGWIT_ADDRESS),
       "Hello World",
       &[pk(NESTED_SEGWIT_WIF_PRIVATE_KEY)],
       None,
     )
-    .unwrap(),
+    .unwrap()
+    .to_string(),
   ));
 }
 
 #[test]
 fn roundtrip_p2sh_p2wsh_2of2_full() {
-  assert_valid(crate::verify::verify_full_encoded(
+  assert_valid(crate::verify::verify_full(
     &addr(P2SH_P2WSH_2OF2_ADDRESS),
     P2SH_P2WSH_2OF2_MESSAGE,
-    &crate::sign::sign_full_encoded(
+    &crate::sign::sign_full(
       &addr(P2SH_P2WSH_2OF2_ADDRESS),
       P2SH_P2WSH_2OF2_MESSAGE,
       &[
@@ -51,16 +52,17 @@ fn roundtrip_p2sh_p2wsh_2of2_full() {
       ],
       Some(&ScriptBuf::from_hex(P2SH_P2WSH_2OF2_WITNESS_SCRIPT).unwrap()),
     )
-    .unwrap(),
+    .unwrap()
+    .to_string(),
   ));
 }
 
 #[test]
 fn roundtrip_p2sh_p2wsh_2of2_shuffled_keys() {
-  assert_valid(crate::verify::verify_full_encoded(
+  assert_valid(crate::verify::verify_full(
     &addr(P2SH_P2WSH_2OF2_ADDRESS),
     P2SH_P2WSH_2OF2_MESSAGE,
-    &crate::sign::sign_full_encoded(
+    &crate::sign::sign_full(
       &addr(P2SH_P2WSH_2OF2_ADDRESS),
       P2SH_P2WSH_2OF2_MESSAGE,
       &[
@@ -69,14 +71,15 @@ fn roundtrip_p2sh_p2wsh_2of2_shuffled_keys() {
       ],
       Some(&ScriptBuf::from_hex(P2SH_P2WSH_2OF2_WITNESS_SCRIPT).unwrap()),
     )
-    .unwrap(),
+    .unwrap()
+    .to_string(),
   ));
 }
 
 #[test]
 fn p2sh_p2wpkh_rejects_uncompressed_key() {
   assert!(matches!(
-    crate::sign::sign_simple_encoded(
+    crate::sign::sign_simple(
       &addr(NESTED_SEGWIT_ADDRESS),
       "foo",
       &[pk(UNCOMPRESSED_WIF_PRIVATE_KEY)],
@@ -85,7 +88,7 @@ fn p2sh_p2wpkh_rejects_uncompressed_key() {
     Err(Error::SimpleFormatUnsupported { .. })
   ));
   assert!(matches!(
-    crate::sign::sign_full_encoded(
+    crate::sign::sign_full(
       &addr(NESTED_SEGWIT_ADDRESS),
       "foo",
       &[pk(UNCOMPRESSED_WIF_PRIVATE_KEY)],
@@ -98,7 +101,7 @@ fn p2sh_p2wpkh_rejects_uncompressed_key() {
 #[test]
 fn verify_simple_rejects_legacy_p2sh_multisig() {
   assert!(matches!(
-    crate::verify::verify_simple(
+    crate::verify::verify_witness(
       &Address::from_str(P2SH_MULTISIG_2OF2_ADDRESS)
         .unwrap()
         .assume_checked(),
@@ -159,7 +162,7 @@ fn verify_p2sh_p2wpkh_uncompressed_and_hybrid_witness_keys() {
 
   // BIP-322 enforces STRICTENC rather than WITNESS_PUBKEYTYPE, so a valid
   // uncompressed witness key verifies.
-  assert_valid(verify_full(&address, "foo", &to_sign));
+  assert_valid(verify_transaction(&address, "foo", &to_sign));
 
   // A hybrid public key (0x06/0x07) violates STRICTENC and must be rejected.
   let mut hybrid = uncompressed;
@@ -173,7 +176,7 @@ fn verify_p2sh_p2wpkh_uncompressed_and_hybrid_witness_keys() {
   hybrid_to_sign.input[0].script_sig = push_only_script(&hybrid_redeem);
   hybrid_to_sign.input[0].witness = Witness::from_slice(&[sig.to_vec(), hybrid]);
   assert!(matches!(
-    verify_full(&hybrid_address, "foo", &hybrid_to_sign),
+    verify_transaction(&hybrid_address, "foo", &hybrid_to_sign),
     Verification::Invalid(Error::InvalidPublicKey)
   ));
 
@@ -181,17 +184,20 @@ fn verify_p2sh_p2wpkh_uncompressed_and_hybrid_witness_keys() {
   let other_address = Address::from_str(NESTED_SEGWIT_ADDRESS)
     .unwrap()
     .assume_checked();
-  let mut other_to_sign = crate::sign::sign_full(
-    &other_address,
-    "foo",
-    &[PrivateKey::from_wif(NESTED_SEGWIT_WIF_PRIVATE_KEY).unwrap()],
-    None,
+  let mut other_to_sign = Transaction::try_from(
+    crate::sign::sign_full(
+      &other_address,
+      "foo",
+      &[PrivateKey::from_wif(NESTED_SEGWIT_WIF_PRIVATE_KEY).unwrap()],
+      None,
+    )
+    .unwrap(),
   )
   .unwrap();
   other_to_sign.input[0].witness =
     Witness::from_slice(&[vec![0; 71], private_key.public_key(&secp).to_bytes()]);
   assert!(matches!(
-    verify_full(&other_address, "foo", &other_to_sign),
+    verify_transaction(&other_address, "foo", &other_to_sign),
     Verification::Invalid(Error::PublicKeyMismatch)
   ));
 }
@@ -199,7 +205,7 @@ fn verify_p2sh_p2wpkh_uncompressed_and_hybrid_witness_keys() {
 #[test]
 fn sign_simple_rejects_p2sh_p2wsh() {
   assert!(matches!(
-    crate::sign::sign_simple_encoded(
+    crate::sign::sign_simple(
       &addr(P2SH_P2WSH_2OF2_ADDRESS),
       "foo",
       &[
@@ -214,10 +220,10 @@ fn sign_simple_rejects_p2sh_p2wsh() {
 
 #[test]
 fn roundtrip_p2sh_multisig_full() {
-  assert_valid(crate::verify::verify_full_encoded(
+  assert_valid(crate::verify::verify_full(
     &addr(P2SH_MULTISIG_2OF2_ADDRESS),
     "foo",
-    &crate::sign::sign_full_encoded(
+    &crate::sign::sign_full(
       &addr(P2SH_MULTISIG_2OF2_ADDRESS),
       "foo",
       &[
@@ -226,7 +232,8 @@ fn roundtrip_p2sh_multisig_full() {
       ],
       Some(&ScriptBuf::from_hex(P2SH_MULTISIG_2OF2_REDEEM_SCRIPT).unwrap()),
     )
-    .unwrap(),
+    .unwrap()
+    .to_string(),
   ));
 }
 
@@ -235,17 +242,20 @@ fn bare_p2sh_rejects_uncommitted_redeem_script() {
   let victim = Address::from_str(P2SH_MULTISIG_2OF2_ADDRESS)
     .unwrap()
     .assume_checked();
-  let mut to_sign = crate::sign::sign_full(
-    &victim,
-    "foo",
-    &[
-      PrivateKey::from_wif(P2SH_MULTISIG_2OF2_PRIVATE_KEY_1).unwrap(),
-      PrivateKey::from_wif(P2SH_MULTISIG_2OF2_PRIVATE_KEY_2).unwrap(),
-    ],
-    Some(&ScriptBuf::from_hex(P2SH_MULTISIG_2OF2_REDEEM_SCRIPT).unwrap()),
+  let mut to_sign = Transaction::try_from(
+    crate::sign::sign_full(
+      &victim,
+      "foo",
+      &[
+        PrivateKey::from_wif(P2SH_MULTISIG_2OF2_PRIVATE_KEY_1).unwrap(),
+        PrivateKey::from_wif(P2SH_MULTISIG_2OF2_PRIVATE_KEY_2).unwrap(),
+      ],
+      Some(&ScriptBuf::from_hex(P2SH_MULTISIG_2OF2_REDEEM_SCRIPT).unwrap()),
+    )
+    .unwrap(),
   )
   .unwrap();
-  assert_valid(verify_full(&victim, "foo", &to_sign));
+  assert_valid(verify_transaction(&victim, "foo", &to_sign));
 
   // The attacker validly signs a 1-of-1 multisig of their own key over the
   // victim's to_sign, but the victim's address does not commit to it.
@@ -269,7 +279,7 @@ fn bare_p2sh_rejects_uncommitted_redeem_script() {
     .into_script();
 
   assert!(matches!(
-    verify_full(&victim, "foo", &to_sign),
+    verify_transaction(&victim, "foo", &to_sign),
     Verification::Invalid(Error::ToSignInvalid)
   ));
 }
@@ -282,17 +292,20 @@ fn verify_p2sh_p2wpkh_rejects_mismatched_key() {
   let victim = Address::from_str(P2SH_P2WSH_2OF2_ADDRESS)
     .unwrap()
     .assume_checked();
-  let mut to_sign = crate::sign::sign_full(
-    &victim,
-    "foo",
-    &[
-      PrivateKey::from_wif(P2SH_P2WSH_2OF2_PRIVATE_KEY_1).unwrap(),
-      PrivateKey::from_wif(P2SH_P2WSH_2OF2_PRIVATE_KEY_2).unwrap(),
-    ],
-    Some(&ScriptBuf::from_hex(P2SH_P2WSH_2OF2_WITNESS_SCRIPT).unwrap()),
+  let mut to_sign = Transaction::try_from(
+    crate::sign::sign_full(
+      &victim,
+      "foo",
+      &[
+        PrivateKey::from_wif(P2SH_P2WSH_2OF2_PRIVATE_KEY_1).unwrap(),
+        PrivateKey::from_wif(P2SH_P2WSH_2OF2_PRIVATE_KEY_2).unwrap(),
+      ],
+      Some(&ScriptBuf::from_hex(P2SH_P2WSH_2OF2_WITNESS_SCRIPT).unwrap()),
+    )
+    .unwrap(),
   )
   .unwrap();
-  assert_valid(verify_full(&victim, "foo", &to_sign));
+  assert_valid(verify_transaction(&victim, "foo", &to_sign));
 
   to_sign.input[0].script_sig = push_only_script(&ScriptBuf::new_p2wpkh(
     &attacker
@@ -302,7 +315,7 @@ fn verify_p2sh_p2wpkh_rejects_mismatched_key() {
   ));
   to_sign.input[0].witness = p2wpkh_witness(&to_sign, &attacker);
   assert!(matches!(
-    verify_full(&victim, "foo", &to_sign),
+    verify_transaction(&victim, "foo", &to_sign),
     Verification::Invalid(Error::ToSignInvalid)
   ));
 
@@ -310,18 +323,21 @@ fn verify_p2sh_p2wpkh_rejects_mismatched_key() {
   let victim = Address::from_str(NESTED_SEGWIT_ADDRESS)
     .unwrap()
     .assume_checked();
-  let mut to_sign = crate::sign::sign_full(
-    &victim,
-    "foo",
-    &[PrivateKey::from_wif(NESTED_SEGWIT_WIF_PRIVATE_KEY).unwrap()],
-    None,
+  let mut to_sign = Transaction::try_from(
+    crate::sign::sign_full(
+      &victim,
+      "foo",
+      &[PrivateKey::from_wif(NESTED_SEGWIT_WIF_PRIVATE_KEY).unwrap()],
+      None,
+    )
+    .unwrap(),
   )
   .unwrap();
-  assert_valid(verify_full(&victim, "foo", &to_sign));
+  assert_valid(verify_transaction(&victim, "foo", &to_sign));
 
   to_sign.input[0].witness = p2wpkh_witness(&to_sign, &attacker);
   assert!(matches!(
-    verify_full(&victim, "foo", &to_sign),
+    verify_transaction(&victim, "foo", &to_sign),
     Verification::Invalid(Error::PublicKeyMismatch)
   ));
 }
@@ -332,14 +348,17 @@ fn verify_p2sh_p2wsh_rejects_tampered_script_sig() {
     .unwrap()
     .assume_checked();
 
-  let mut to_sign = crate::sign::sign_full(
-    &address,
-    P2SH_P2WSH_2OF2_MESSAGE,
-    &[
-      PrivateKey::from_wif(P2SH_P2WSH_2OF2_PRIVATE_KEY_1).unwrap(),
-      PrivateKey::from_wif(P2SH_P2WSH_2OF2_PRIVATE_KEY_2).unwrap(),
-    ],
-    Some(&ScriptBuf::from_hex(P2SH_P2WSH_2OF2_WITNESS_SCRIPT).unwrap()),
+  let mut to_sign = Transaction::try_from(
+    crate::sign::sign_full(
+      &address,
+      P2SH_P2WSH_2OF2_MESSAGE,
+      &[
+        PrivateKey::from_wif(P2SH_P2WSH_2OF2_PRIVATE_KEY_1).unwrap(),
+        PrivateKey::from_wif(P2SH_P2WSH_2OF2_PRIVATE_KEY_2).unwrap(),
+      ],
+      Some(&ScriptBuf::from_hex(P2SH_P2WSH_2OF2_WITNESS_SCRIPT).unwrap()),
+    )
+    .unwrap(),
   )
   .unwrap();
 
@@ -348,7 +367,7 @@ fn verify_p2sh_p2wsh_rejects_tampered_script_sig() {
   // Without a redeem script push, the spend is bare P2SH, which takes no
   // witness.
   assert!(matches!(
-    crate::verify::verify_full(&address, P2SH_P2WSH_2OF2_MESSAGE, &to_sign),
+    crate::verify::verify_transaction(&address, P2SH_P2WSH_2OF2_MESSAGE, &to_sign),
     Verification::Invalid(Error::InvalidWitness)
   ));
 }
@@ -356,7 +375,7 @@ fn verify_p2sh_p2wsh_rejects_tampered_script_sig() {
 #[test]
 fn sign_p2sh_rejects_mismatched_witness_script() {
   assert!(matches!(
-    crate::sign::sign_full_encoded(
+    crate::sign::sign_full(
       &addr(P2SH_P2WSH_2OF2_ADDRESS),
       "foo",
       &[
@@ -387,7 +406,7 @@ fn codeseparator_in_p2sh_p2wsh_full_is_invalid() {
   psbt.inputs[0].final_script_sig = Some(push_only_script(&p2wsh_program));
 
   assert!(matches!(
-    crate::verify::verify_full(&address, "msg", &psbt.extract_tx().unwrap()),
+    crate::verify::verify_transaction(&address, "msg", &psbt.extract_tx().unwrap()),
     Verification::Invalid(Error::CodeSeparator)
   ));
 }
@@ -398,19 +417,22 @@ fn verify_p2sh_multisig_rejects_non_minimal_push() {
     .unwrap()
     .assume_checked();
 
-  let mut to_sign = crate::sign::sign_full(
-    &address,
-    "foo",
-    &[
-      PrivateKey::from_wif(P2SH_MULTISIG_2OF2_PRIVATE_KEY_1).unwrap(),
-      PrivateKey::from_wif(P2SH_MULTISIG_2OF2_PRIVATE_KEY_2).unwrap(),
-    ],
-    Some(&ScriptBuf::from_hex(P2SH_MULTISIG_2OF2_REDEEM_SCRIPT).unwrap()),
+  let mut to_sign = Transaction::try_from(
+    crate::sign::sign_full(
+      &address,
+      "foo",
+      &[
+        PrivateKey::from_wif(P2SH_MULTISIG_2OF2_PRIVATE_KEY_1).unwrap(),
+        PrivateKey::from_wif(P2SH_MULTISIG_2OF2_PRIVATE_KEY_2).unwrap(),
+      ],
+      Some(&ScriptBuf::from_hex(P2SH_MULTISIG_2OF2_REDEEM_SCRIPT).unwrap()),
+    )
+    .unwrap(),
   )
   .unwrap();
 
   assert!(matches!(
-    verify_full(&address, "foo", &to_sign),
+    verify_transaction(&address, "foo", &to_sign),
     Verification::Valid { .. }
   ));
 
@@ -435,7 +457,7 @@ fn verify_p2sh_multisig_rejects_non_minimal_push() {
   to_sign.input[0].script_sig = ScriptBuf::from_bytes(bytes);
 
   assert!(matches!(
-    crate::verify::verify_full(&address, "foo", &to_sign),
+    crate::verify::verify_transaction(&address, "foo", &to_sign),
     Verification::Invalid(Error::InvalidWitness)
   ));
 }
@@ -466,7 +488,7 @@ fn bare_p2sh_non_minimal_multisig_pubkey_push_is_invalid() {
     .push_slice(push_bytes(multisig.as_bytes()))
     .into_script();
 
-  let result = verify_full(&address, "foo", &tx);
+  let result = verify_transaction(&address, "foo", &tx);
   assert!(
     matches!(result, Verification::Invalid(Error::InvalidWitness)),
     "got {result:?}"
@@ -493,7 +515,7 @@ fn p2sh_small_integer_push_can_satisfy_if_branch() {
     .into_script();
 
   assert!(matches!(
-    verify_full(&address, "foo", &tx),
+    verify_transaction(&address, "foo", &tx),
     Verification::Inconclusive
   ));
 }
@@ -521,7 +543,7 @@ fn p2sh_small_integer_pass_through_is_not_rejected() {
       .push_slice(push_bytes(redeem_script.as_bytes()))
       .into_script();
 
-    let result = verify_full(&address, "foo", &tx);
+    let result = verify_transaction(&address, "foo", &tx);
     assert!(
       matches!(result, Verification::Inconclusive),
       "opcode {opcode:?}: {result:?}"
@@ -594,7 +616,7 @@ fn interpreter_p2sh_single_key_is_inconclusive() {
     .into_script();
 
   assert!(matches!(
-    verify_full(&address, "foo", &tx),
+    verify_transaction(&address, "foo", &tx),
     Verification::Inconclusive
   ));
 }
@@ -635,7 +657,7 @@ fn interpreter_p2sh_p2wsh_single_key_is_inconclusive() {
   tx.input[0].script_sig = push_only_script(&p2wsh_program);
 
   assert!(matches!(
-    verify_full(&address, "foo", &tx),
+    verify_transaction(&address, "foo", &tx),
     Verification::Inconclusive
   ));
 }
@@ -678,7 +700,7 @@ fn oversized_bare_p2sh_redeem_script_is_invalid() {
     .into_script();
 
   assert!(matches!(
-    verify_full(&address, "foo", &tx),
+    verify_transaction(&address, "foo", &tx),
     Verification::Invalid(Error::InvalidWitness)
   ));
 
@@ -704,7 +726,7 @@ fn oversized_bare_p2sh_redeem_script_is_invalid() {
   .unsigned_tx;
   max_tx.input[0].script_sig = push_only_script(&max_redeem);
   assert!(matches!(
-    verify_full(&max_address, "foo", &max_tx),
+    verify_transaction(&max_address, "foo", &max_tx),
     Verification::Inconclusive
   ));
 }
@@ -725,17 +747,20 @@ fn bare_p2sh_multisig_requires_null_dummy_and_sighash_all() {
   let address = Address::from_str(P2SH_MULTISIG_2OF2_ADDRESS)
     .unwrap()
     .assume_checked();
-  let to_sign = crate::sign::sign_full(
-    &address,
-    "foo",
-    &[
-      PrivateKey::from_wif(P2SH_MULTISIG_2OF2_PRIVATE_KEY_1).unwrap(),
-      PrivateKey::from_wif(P2SH_MULTISIG_2OF2_PRIVATE_KEY_2).unwrap(),
-    ],
-    Some(&ScriptBuf::from_hex(P2SH_MULTISIG_2OF2_REDEEM_SCRIPT).unwrap()),
+  let to_sign = Transaction::try_from(
+    crate::sign::sign_full(
+      &address,
+      "foo",
+      &[
+        PrivateKey::from_wif(P2SH_MULTISIG_2OF2_PRIVATE_KEY_1).unwrap(),
+        PrivateKey::from_wif(P2SH_MULTISIG_2OF2_PRIVATE_KEY_2).unwrap(),
+      ],
+      Some(&ScriptBuf::from_hex(P2SH_MULTISIG_2OF2_REDEEM_SCRIPT).unwrap()),
+    )
+    .unwrap(),
   )
   .unwrap();
-  assert_valid(verify_full(&address, "foo", &to_sign));
+  assert_valid(verify_transaction(&address, "foo", &to_sign));
 
   // `OP_0 <sig_1> <sig_2> <redeem script>`
   let pushes = script_sig_pushes(&to_sign.input[0].script_sig);
@@ -752,7 +777,7 @@ fn bare_p2sh_multisig_requires_null_dummy_and_sighash_all() {
     )
     .into_script();
   assert!(matches!(
-    verify_full(&address, "foo", &non_null_dummy),
+    verify_transaction(&address, "foo", &non_null_dummy),
     Verification::Invalid(Error::InvalidWitness)
   ));
 
@@ -766,7 +791,7 @@ fn bare_p2sh_multisig_requires_null_dummy_and_sighash_all() {
     })
     .into_script();
   assert!(matches!(
-    verify_full(&address, "foo", &sighash_none),
+    verify_transaction(&address, "foo", &sighash_none),
     Verification::Invalid(Error::SigHashTypeUnsupported { .. })
   ));
 
@@ -780,7 +805,7 @@ fn bare_p2sh_multisig_requires_null_dummy_and_sighash_all() {
     .push_slice(push_bytes(&pushes[3]))
     .into_script();
   assert!(matches!(
-    verify_full(&address, "foo", &op2_sig),
+    verify_transaction(&address, "foo", &op2_sig),
     Verification::Invalid(Error::SigHashTypeUnsupported { .. })
   ));
 }

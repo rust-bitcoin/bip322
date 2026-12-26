@@ -2,8 +2,8 @@
 
 use arbitrary::Arbitrary;
 use bip322::{
-  verify_full, verify_full_encoded, verify_pof, verify_pof_encoded, verify_simple,
-  verify_simple_encoded, LockParams, PSBT_GLOBAL_GENERIC_SIGNED_MESSAGE,
+  verify_full, verify_pof, verify_psbt, verify_simple, verify_transaction, verify_witness,
+  LockParams, PSBT_GLOBAL_GENERIC_SIGNED_MESSAGE,
 };
 use bip322_differential::generators::{
   build_custom_taproot_leaf, build_unsigned_to_sign, build_valid_full, build_valid_pof,
@@ -512,8 +512,8 @@ fn check_simple_proof(
   is_forgery: bool,
   context: &str,
 ) {
-  let simple_verdict = verify_simple(address, message, witness);
-  let simple_encoded = verify_simple_encoded(address, message, &encode_simple(witness));
+  let simple_verdict = verify_witness(address, message, witness);
+  let simple_encoded = verify_simple(address, message, &encode_simple(witness));
   assert_verdict_parity(&simple_verdict, &simple_encoded, context);
   if is_forgery {
     assert!(
@@ -728,8 +728,8 @@ fn run_full_and_simple(message: &str, case: FullAndSimpleCase) {
 
   apply_tx_mutations(&mut to_sign, case.mutations);
 
-  let verdict = verify_full(&victim.address, message, &to_sign);
-  let encoded = verify_full_encoded(&victim.address, message, &encode_full(&to_sign));
+  let verdict = verify_transaction(&victim.address, message, &to_sign);
+  let encoded = verify_full(&victim.address, message, &encode_full(&to_sign));
   assert_verdict_parity(&verdict, &encoded, "attacker_vs_kernel full");
 
   if is_forgery {
@@ -860,8 +860,8 @@ fn run_pof(message: &str, case: PofCase) {
 
   apply_pof_mutations(&mut psbt, case.mutate_input, case.mutations);
 
-  let verdict = verify_pof(&challenge.address, &verify_message, &psbt);
-  let encoded = verify_pof_encoded(&challenge.address, &verify_message, &encode_pof(&psbt));
+  let verdict = verify_psbt(&challenge.address, &verify_message, &psbt);
+  let encoded = verify_pof(&challenge.address, &verify_message, &encode_pof(&psbt));
   assert_verdict_parity(&verdict, &encoded, "attacker_vs_kernel pof");
 
   if is_forgery {
@@ -920,8 +920,8 @@ fn run_custom_taproot_leaf(message: &str, mut case: CustomTaprootLeafCase) {
   }
   to_sign.input[0].witness = witness.clone();
 
-  let verdict = verify_full(&address, message, &to_sign);
-  let encoded = verify_full_encoded(&address, message, &encode_full(&to_sign));
+  let verdict = verify_transaction(&address, message, &to_sign);
+  let encoded = verify_full(&address, message, &encode_full(&to_sign));
   assert_verdict_parity(&verdict, &encoded, "attacker_vs_kernel custom tapleaf full");
   assert_soundness(
     &verdict,

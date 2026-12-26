@@ -118,11 +118,14 @@ pub(crate) const INCORRECT_PREFIX_SIGNATURE: &str =
 pub(crate) fn full_p2wpkh_to_sign() -> (Address, Transaction) {
   let address = Address::from_str(SEGWIT_ADDRESS).unwrap().assume_checked();
 
-  let to_sign = crate::sign::sign_full(
-    &address,
-    "foo",
-    &[PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap()],
-    None,
+  let to_sign = Transaction::try_from(
+    crate::sign::sign_full(
+      &address,
+      "foo",
+      &[PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap()],
+      None,
+    )
+    .unwrap(),
   )
   .unwrap();
 
@@ -130,14 +133,17 @@ pub(crate) fn full_p2wpkh_to_sign() -> (Address, Transaction) {
 }
 
 pub(crate) fn p2wsh_2of2_witness(address: &Address) -> Witness {
-  crate::sign::sign_simple(
-    address,
-    P2WSH_2OF2_MESSAGE,
-    &[
-      PrivateKey::from_wif(P2WSH_2OF2_PRIVATE_KEY_1).unwrap(),
-      PrivateKey::from_wif(P2WSH_2OF2_PRIVATE_KEY_2).unwrap(),
-    ],
-    Some(&ScriptBuf::from_hex(P2WSH_2OF2_WITNESS_SCRIPT).unwrap()),
+  Witness::try_from(
+    crate::sign::sign_simple(
+      address,
+      P2WSH_2OF2_MESSAGE,
+      &[
+        PrivateKey::from_wif(P2WSH_2OF2_PRIVATE_KEY_1).unwrap(),
+        PrivateKey::from_wif(P2WSH_2OF2_PRIVATE_KEY_2).unwrap(),
+      ],
+      Some(&ScriptBuf::from_hex(P2WSH_2OF2_WITNESS_SCRIPT).unwrap()),
+    )
+    .unwrap(),
   )
   .unwrap()
 }
@@ -165,12 +171,15 @@ pub(crate) fn pof_p2tr_proof_input() -> ProofInput {
 
 pub(crate) fn pof_with_p2wpkh_challenge(proof_inputs: &[ProofInput]) -> (Address, Psbt) {
   let address = Address::from_str(SEGWIT_ADDRESS).unwrap().assume_checked();
-  let psbt = sign_pof(
-    &address,
-    POF_P2TR_MESSAGE,
-    &[PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap()],
-    None,
-    proof_inputs,
+  let psbt = Psbt::try_from(
+    sign_pof(
+      &address,
+      POF_P2TR_MESSAGE,
+      &[PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap()],
+      None,
+      proof_inputs,
+    )
+    .unwrap(),
   )
   .unwrap();
 

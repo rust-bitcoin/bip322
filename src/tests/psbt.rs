@@ -239,7 +239,7 @@ fn finalize_psbt_accepts_duplicate_key_in_one_of_two_multisig() {
   sign_bip322_psbt_input(&mut psbt, &private_key, 0).unwrap();
 
   let encoded = finalize_bip322_psbt(psbt).unwrap().to_string();
-  assert_valid(verify_full_encoded(&address, "foo", &encoded));
+  assert_valid(verify_full(&address, "foo", &encoded));
 }
 
 #[test]
@@ -391,11 +391,7 @@ fn finalize_psbt_derives_missing_p2sh_p2wpkh_redeem_script() {
   psbt.inputs[0].redeem_script = None;
 
   let encoded = finalize_bip322_psbt(psbt).unwrap().to_string();
-  assert_valid(verify_full_encoded(
-    &addr(NESTED_SEGWIT_ADDRESS),
-    "foo",
-    &encoded,
-  ));
+  assert_valid(verify_full(&addr(NESTED_SEGWIT_ADDRESS), "foo", &encoded));
 }
 
 #[test]
@@ -643,10 +639,13 @@ fn sign_psbt_rejects_uncompressed_key_for_segwit() {
 fn psbt_message_sighash_and_finalizer_rules_are_enforced() {
   let address = Address::from_str(SEGWIT_ADDRESS).unwrap().assume_checked();
   // Non-UTF-8 messages are rejected at the type level on PSBT creation APIs
-  // (`message: &str`), while `sign_full` and `verify_full` support raw bytes.
+  // (`message: &str`), while `sign_full` and `verify_transaction` support raw bytes.
   let binary_message = [0xff, 0x00, 0xfe];
-  let tx = sign_full(&address, binary_message, &[pk(WIF_PRIVATE_KEY)], None).unwrap();
-  assert_valid(verify_full(&address, binary_message, &tx));
+  let tx = Transaction::try_from(
+    sign_full(&address, binary_message, &[pk(WIF_PRIVATE_KEY)], None).unwrap(),
+  )
+  .unwrap();
+  assert_valid(verify_transaction(&address, binary_message, &tx));
 
   // A manually crafted non-UTF-8 0x09 field is rejected on verification.
   let mut non_utf8_psbt = create_bip322_psbt(&address, "foo", None).unwrap();
@@ -654,7 +653,7 @@ fn psbt_message_sighash_and_finalizer_rules_are_enforced() {
     .unknown
     .insert(signed_message_key(), vec![0xff]);
   assert!(matches!(
-    verify_pof(&address, "foo", &non_utf8_psbt),
+    verify_psbt(&address, "foo", &non_utf8_psbt),
     Verification::Invalid(Error::MessageNotUtf8)
   ));
 
@@ -702,7 +701,7 @@ fn finalize_psbt_accepts_default_tap_key_sig_without_declared_sighash() {
   assert_eq!(psbt.inputs[0].tap_key_sig.unwrap().to_vec().len(), 64);
 
   let encoded = finalize_bip322_psbt(psbt).unwrap().to_string();
-  assert_valid(verify_full_encoded(&addr(TAPROOT_ADDRESS), "foo", &encoded));
+  assert_valid(verify_full(&addr(TAPROOT_ADDRESS), "foo", &encoded));
 }
 
 #[test]
@@ -848,7 +847,7 @@ fn taproot_psbt_default_sighash_and_finalizer_cleanup() {
     assert!(input.hash256_preimages.is_empty());
   }
   assert!(!finalized.unknown.is_empty());
-  assert_valid(verify_pof(&address, POF_P2TR_MESSAGE, &finalized));
+  assert_valid(verify_psbt(&address, POF_P2TR_MESSAGE, &finalized));
 }
 
 #[test]

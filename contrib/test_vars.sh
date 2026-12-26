@@ -11,4 +11,4 @@ FEATURES_WITH_STD=""
 FEATURES_WITHOUT_STD=""
 
 # Run these examples.
-EXAMPLES="simple_sign_verify_encoded:default"
+EXAMPLES="simple_sign_verify:default multisig_psbt:default proof_of_funds:default verify_auto:default"

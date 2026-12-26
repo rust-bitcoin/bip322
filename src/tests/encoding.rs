@@ -6,20 +6,21 @@ use crate::verify::preflight::{self, Check, PsbtShape};
 fn encoded_decode_failure_and_validation_failure_are_both_invalid() {
   // malformed encoding: a decode failure
   assert!(matches!(
-    crate::verify::verify_simple_encoded(&addr(SEGWIT_ADDRESS), "Hello World", "not base64!!!"),
+    crate::verify::verify_simple(&addr(SEGWIT_ADDRESS), "Hello World", "not base64!!!"),
     Verification::Invalid(Error::SignatureDecode { .. })
   ));
 
   // well-formed encoding, wrong message: a validation failure
-  let signature = crate::sign::sign_simple_encoded(
+  let signature = crate::sign::sign_simple(
     &addr(SEGWIT_ADDRESS),
     "Hello World",
     &[pk(WIF_PRIVATE_KEY)],
     None,
   )
-  .unwrap();
+  .unwrap()
+  .to_string();
   assert!(matches!(
-    crate::verify::verify_simple_encoded(&addr(SEGWIT_ADDRESS), "wrong message", &signature),
+    crate::verify::verify_simple(&addr(SEGWIT_ADDRESS), "wrong message", &signature),
     Verification::Invalid(Error::SignatureInvalid { .. })
   ));
 }
@@ -34,16 +35,17 @@ fn encoded_verifiers_reject_trailing_bytes() {
     format!("{prefix}{}", general_purpose::STANDARD.encode(bytes))
   }
 
-  let simple = crate::sign::sign_simple_encoded(
+  let simple = crate::sign::sign_simple(
     &addr(SEGWIT_ADDRESS),
     "Hello World",
     &[pk(WIF_PRIVATE_KEY)],
     None,
   )
-  .unwrap();
+  .unwrap()
+  .to_string();
 
   assert!(matches!(
-    crate::verify::verify_simple_encoded(
+    crate::verify::verify_simple(
       &addr(SEGWIT_ADDRESS),
       "Hello World",
       &with_trailing_byte(&simple)
@@ -51,16 +53,17 @@ fn encoded_verifiers_reject_trailing_bytes() {
     Verification::Invalid(Error::TrailingBytes)
   ));
 
-  let full = crate::sign::sign_full_encoded(
+  let full = crate::sign::sign_full(
     &addr(SEGWIT_ADDRESS),
     "Hello World",
     &[pk(WIF_PRIVATE_KEY)],
     None,
   )
-  .unwrap();
+  .unwrap()
+  .to_string();
 
   assert!(matches!(
-    crate::verify::verify_full_encoded(
+    crate::verify::verify_full(
       &addr(SEGWIT_ADDRESS),
       "Hello World",
       &with_trailing_byte(&full)
@@ -68,17 +71,18 @@ fn encoded_verifiers_reject_trailing_bytes() {
     Verification::Invalid(Error::TrailingBytes)
   ));
 
-  let pof = crate::sign::sign_pof_encoded(
+  let pof = crate::sign::sign_pof(
     &addr(POF_P2TR_ADDRESS),
     POF_P2TR_MESSAGE,
     &[pk(POF_P2TR_CHALLENGE_KEY)],
     None,
     &[pof_p2tr_proof_input()],
   )
-  .unwrap();
+  .unwrap()
+  .to_string();
 
   assert!(matches!(
-    verify_pof_encoded(
+    verify_pof(
       &addr(POF_P2TR_ADDRESS),
       POF_P2TR_MESSAGE,
       &with_trailing_byte(&pof)
@@ -90,7 +94,7 @@ fn encoded_verifiers_reject_trailing_bytes() {
 #[test]
 fn encoded_witness_rejects_impossible_counts_without_allocation() {
   assert!(matches!(
-    verify_simple_encoded(&addr(SEGWIT_ADDRESS), "", "/gAJPQA="),
+    verify_simple(&addr(SEGWIT_ADDRESS), "", "/gAJPQA="),
     Verification::Invalid(Error::InvalidWitness)
   ));
 }
@@ -118,7 +122,7 @@ fn full_and_psbt_preflights_bound_witness_counts() {
     general_purpose::STANDARD.encode(&bad_tx)
   );
   assert!(matches!(
-    verify_full_encoded(&addr(SEGWIT_ADDRESS), "foo", &encoded),
+    verify_full(&addr(SEGWIT_ADDRESS), "foo", &encoded),
     Verification::Invalid(Error::ToSignInvalid)
   ));
 
@@ -162,7 +166,7 @@ fn full_and_psbt_preflights_bound_witness_counts() {
     general_purpose::STANDARD.encode(&bad_psbt)
   );
   assert!(matches!(
-    verify_pof_encoded(&addr(SEGWIT_ADDRESS), POF_P2TR_MESSAGE, &encoded),
+    verify_pof(&addr(SEGWIT_ADDRESS), POF_P2TR_MESSAGE, &encoded),
     Verification::Invalid(Error::ToSignInvalid)
   ));
 
@@ -201,11 +205,14 @@ fn full_and_psbt_preflights_bound_witness_counts() {
 #[test]
 fn witness_preflight_checks_boundaries() {
   let address = Address::from_str(SEGWIT_ADDRESS).unwrap().assume_checked();
-  let witness = crate::sign::sign_simple(
-    &address,
-    "foo",
-    &[PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap()],
-    None,
+  let witness = Witness::try_from(
+    crate::sign::sign_simple(
+      &address,
+      "foo",
+      &[PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap()],
+      None,
+    )
+    .unwrap(),
   )
   .unwrap();
   let mut encoded = Vec::new();
@@ -237,15 +244,16 @@ fn encoded_verifiers_reject_payloads_over_the_weight_limit() {
 
   // At the limit, the padding is decoded and found to trail the proof; past
   // it, the payload is rejected before decoding.
-  let simple = crate::sign::sign_simple_encoded(
+  let simple = crate::sign::sign_simple(
     &addr(SEGWIT_ADDRESS),
     "Hello World",
     &[pk(WIF_PRIVATE_KEY)],
     None,
   )
-  .unwrap();
+  .unwrap()
+  .to_string();
   assert!(matches!(
-    verify_simple_encoded(
+    verify_simple(
       &addr(SEGWIT_ADDRESS),
       "Hello World",
       &padded(&simple, 4_000_000)
@@ -253,7 +261,7 @@ fn encoded_verifiers_reject_payloads_over_the_weight_limit() {
     Verification::Invalid(Error::TrailingBytes)
   ));
   assert!(matches!(
-    verify_simple_encoded(
+    verify_simple(
       &addr(SEGWIT_ADDRESS),
       "Hello World",
       &padded(&simple, 4_000_001)
@@ -261,15 +269,16 @@ fn encoded_verifiers_reject_payloads_over_the_weight_limit() {
     Verification::Invalid(Error::ToSignInvalid)
   ));
 
-  let full = crate::sign::sign_full_encoded(
+  let full = crate::sign::sign_full(
     &addr(SEGWIT_ADDRESS),
     "Hello World",
     &[pk(WIF_PRIVATE_KEY)],
     None,
   )
-  .unwrap();
+  .unwrap()
+  .to_string();
   assert!(matches!(
-    verify_full_encoded(
+    verify_full(
       &addr(SEGWIT_ADDRESS),
       "Hello World",
       &padded(&full, 4_000_000)
@@ -277,7 +286,7 @@ fn encoded_verifiers_reject_payloads_over_the_weight_limit() {
     Verification::Invalid(Error::TrailingBytes)
   ));
   assert!(matches!(
-    verify_full_encoded(
+    verify_full(
       &addr(SEGWIT_ADDRESS),
       "Hello World",
       &padded(&full, 4_000_001)
@@ -291,23 +300,23 @@ fn encoded_verifiers_reject_oversized_base64_text() {
   let payload = "A".repeat(MAX_ENCODED_SIZE + 1);
 
   assert!(matches!(
-    verify_simple_encoded(&addr(SEGWIT_ADDRESS), "Hello World", &payload),
+    verify_simple(&addr(SEGWIT_ADDRESS), "Hello World", &payload),
     Verification::Invalid(Error::ToSignInvalid)
   ));
   assert!(matches!(
-    verify_full_encoded(&addr(SEGWIT_ADDRESS), "Hello World", &payload),
+    verify_full(&addr(SEGWIT_ADDRESS), "Hello World", &payload),
     Verification::Invalid(Error::ToSignInvalid)
   ));
 
   let simple = format!("{SIMPLE_SIGNATURE_PREFIX}{payload}");
   assert!(matches!(
-    verify_simple_encoded(&addr(SEGWIT_ADDRESS), "Hello World", &simple),
+    verify_simple(&addr(SEGWIT_ADDRESS), "Hello World", &simple),
     Verification::Invalid(Error::ToSignInvalid)
   ));
 
   let full = format!("{FULL_SIGNATURE_PREFIX}{payload}");
   assert!(matches!(
-    verify_full_encoded(&addr(SEGWIT_ADDRESS), "Hello World", &full),
+    verify_full(&addr(SEGWIT_ADDRESS), "Hello World", &full),
     Verification::Invalid(Error::ToSignInvalid)
   ));
 }
@@ -318,7 +327,7 @@ fn pof_encoded_verifier_reports_oversized_base64_text_as_inconclusive() {
   let encoded = format!("{POF_SIGNATURE_PREFIX}{payload}");
 
   assert!(matches!(
-    verify_pof_encoded(&addr(SEGWIT_ADDRESS), POF_P2TR_MESSAGE, &encoded),
+    verify_pof(&addr(SEGWIT_ADDRESS), POF_P2TR_MESSAGE, &encoded),
     Verification::Inconclusive
   ));
 }
@@ -367,7 +376,7 @@ fn pof_encoded_verifier_reports_oversized_decoded_payloads_as_inconclusive() {
   };
 
   // At exactly MAX_POF_DECODED_SIZE, the decoded proof is still verified.
-  assert_valid(verify_pof_encoded(
+  assert_valid(verify_pof(
     &address,
     POF_P2TR_MESSAGE,
     &padded(MAX_POF_DECODED_SIZE),
@@ -382,7 +391,7 @@ fn pof_encoded_verifier_reports_oversized_decoded_payloads_as_inconclusive() {
     POF_SIGNATURE_PREFIX.len() + MAX_POF_ENCODED_SIZE
   );
   assert!(matches!(
-    verify_pof_encoded(&address, POF_P2TR_MESSAGE, &encoded),
+    verify_pof(&address, POF_P2TR_MESSAGE, &encoded),
     Verification::Inconclusive
   ));
 }
@@ -459,7 +468,7 @@ fn legacy_encoded_verifier_rejects_oversized_signature_before_decoding() {
   let payload = "A".repeat(MAX_LEGACY_ENCODED_SIZE + 1);
 
   assert!(matches!(
-    crate::verify::verify_legacy_encoded(&addr(LEGACY_ADDRESS), "", &payload),
+    crate::verify::verify_legacy(&addr(LEGACY_ADDRESS), "", &payload),
     Verification::Invalid(Error::EncodedSignatureTooLong {
       length,
       max,
@@ -496,7 +505,7 @@ fn psbt_preflight_reads_zero_input_transactions_like_rust_bitcoin() {
       general_purpose::STANDARD.encode(&bytes)
     );
     assert!(matches!(
-      verify_pof_encoded(&addr(SEGWIT_ADDRESS), "foo", &encoded),
+      verify_pof(&addr(SEGWIT_ADDRESS), "foo", &encoded),
       Verification::Invalid(Error::ToSignInvalid)
     ));
   }

@@ -61,16 +61,17 @@ fn roundtrip_pof_p2tr_with_inputs() {
     },
   ];
 
-  let signature = sign_pof_encoded(
+  let signature = sign_pof(
     &addr(POF_P2TR_ADDRESS),
     POF_P2TR_MESSAGE,
     &[pk(POF_P2TR_CHALLENGE_KEY)],
     None,
     &proof_inputs,
   )
-  .unwrap();
+  .unwrap()
+  .to_string();
 
-  assert_valid(verify_pof_encoded(
+  assert_valid(verify_pof(
     &addr(POF_P2TR_ADDRESS),
     POF_P2TR_MESSAGE,
     &signature,
@@ -101,12 +102,15 @@ fn pof_tampered_witness_utxo_is_rejected() {
     .unwrap()
     .assume_checked();
 
-  let mut psbt = sign_pof(
-    &address,
-    POF_P2TR_MESSAGE,
-    &[PrivateKey::from_wif(POF_P2TR_CHALLENGE_KEY).unwrap()],
-    None,
-    &proof_inputs,
+  let mut psbt = Psbt::try_from(
+    sign_pof(
+      &address,
+      POF_P2TR_MESSAGE,
+      &[PrivateKey::from_wif(POF_P2TR_CHALLENGE_KEY).unwrap()],
+      None,
+      &proof_inputs,
+    )
+    .unwrap(),
   )
   .unwrap();
 
@@ -117,7 +121,7 @@ fn pof_tampered_witness_utxo_is_rejected() {
   // Taproot signatures commit to every previous output, so even the
   // challenge's signature no longer verifies.
   assert!(matches!(
-    verify_pof(&address, POF_P2TR_MESSAGE, &psbt),
+    verify_psbt(&address, POF_P2TR_MESSAGE, &psbt),
     Verification::Invalid(Error::SignatureInvalid { .. })
   ));
 }
@@ -150,17 +154,18 @@ fn roundtrip_pof_with_legacy_input() {
     witness_script: None,
   }];
 
-  assert_valid(verify_pof_encoded(
+  assert_valid(verify_pof(
     &addr(POF_P2TR_ADDRESS),
     POF_P2TR_MESSAGE,
-    &sign_pof_encoded(
+    &sign_pof(
       &addr(POF_P2TR_ADDRESS),
       POF_P2TR_MESSAGE,
       &[pk(POF_P2TR_CHALLENGE_KEY)],
       None,
       &proof_inputs,
     )
-    .unwrap(),
+    .unwrap()
+    .to_string(),
   ));
 }
 
@@ -211,14 +216,17 @@ fn roundtrip_pof_with_p2sh_multisig_input() {
     witness_script: Some(ScriptBuf::from_hex(P2SH_MULTISIG_2OF2_REDEEM_SCRIPT).unwrap()),
   }];
 
-  let to_sign = sign_pof(
-    &Address::from_str(POF_P2TR_ADDRESS)
-      .unwrap()
-      .assume_checked(),
-    POF_P2TR_MESSAGE,
-    &[PrivateKey::from_wif(POF_P2TR_CHALLENGE_KEY).unwrap()],
-    None,
-    &proof_inputs,
+  let to_sign = Psbt::try_from(
+    sign_pof(
+      &Address::from_str(POF_P2TR_ADDRESS)
+        .unwrap()
+        .assume_checked(),
+      POF_P2TR_MESSAGE,
+      &[PrivateKey::from_wif(POF_P2TR_CHALLENGE_KEY).unwrap()],
+      None,
+      &proof_inputs,
+    )
+    .unwrap(),
   )
   .unwrap();
 
@@ -227,7 +235,7 @@ fn roundtrip_pof_with_p2sh_multisig_input() {
   assert!(to_sign.inputs[1].non_witness_utxo.is_some());
 
   assert!(matches!(
-    verify_pof(
+    verify_psbt(
       &Address::from_str(POF_P2TR_ADDRESS)
         .unwrap()
         .assume_checked(),
@@ -255,11 +263,11 @@ fn timelocked_pof_reports_time_and_age() {
       locks,
     },
   )
-  .map(|psbt| Proof::ProofOfFunds(psbt).to_string())
+  .map(|p| p.to_string())
   .unwrap();
 
   assert!(matches!(
-    verify_pof_encoded(&addr(POF_P2TR_ADDRESS), POF_P2TR_MESSAGE, &signature),
+    verify_pof(&addr(POF_P2TR_ADDRESS), POF_P2TR_MESSAGE, &signature),
     Verification::Valid { time, age }
       if time == locks.lock_time && age == locks.sequence
   ));
@@ -269,12 +277,15 @@ fn timelocked_pof_reports_time_and_age() {
 fn pof_uninterpretable_input_is_inconclusive() {
   let address = Address::from_str(SEGWIT_ADDRESS).unwrap().assume_checked();
 
-  let mut psbt = sign_pof(
-    &address,
-    POF_P2TR_MESSAGE,
-    &[PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap()],
-    None,
-    &[pof_p2tr_proof_input()],
+  let mut psbt = Psbt::try_from(
+    sign_pof(
+      &address,
+      POF_P2TR_MESSAGE,
+      &[PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap()],
+      None,
+      &[pof_p2tr_proof_input()],
+    )
+    .unwrap(),
   )
   .unwrap();
 
@@ -283,7 +294,7 @@ fn pof_uninterpretable_input_is_inconclusive() {
       .unwrap();
 
   assert!(matches!(
-    verify_pof(&address, POF_P2TR_MESSAGE, &psbt),
+    verify_psbt(&address, POF_P2TR_MESSAGE, &psbt),
     Verification::Inconclusive
   ));
 }
@@ -295,7 +306,7 @@ fn pof_rejects_mismatched_or_non_utf8_signed_message_field() {
     let (address, mut psbt) = pof_with_p2wpkh_challenge(&[pof_p2tr_proof_input()]);
     psbt.unknown.insert(signed_message_key(), value);
 
-    let result = verify_pof(&address, POF_P2TR_MESSAGE, &psbt);
+    let result = verify_psbt(&address, POF_P2TR_MESSAGE, &psbt);
     if utf8 {
       assert!(
         matches!(result, Verification::Invalid(Error::ToSignInvalid)),
@@ -348,7 +359,7 @@ fn pof_challenge_utxo_must_be_the_challenge_output() {
     },
   )
   .unwrap();
-  assert_valid(verify_pof(
+  assert_valid(verify_psbt(
     &victim,
     POF_P2TR_MESSAGE,
     &sign(unsigned.clone(), &victim_key),
@@ -376,7 +387,7 @@ fn pof_challenge_utxo_must_be_the_challenge_output() {
   ] {
     let mut psbt = unsigned.clone();
     psbt.inputs[0].witness_utxo = Some(challenge_utxo);
-    let result = verify_pof(&victim, POF_P2TR_MESSAGE, &sign(psbt, &challenge_key));
+    let result = verify_psbt(&victim, POF_P2TR_MESSAGE, &sign(psbt, &challenge_key));
     assert!(
       matches!(result, Verification::Invalid(Error::ToSignInvalid)),
       "got {result:?}"
@@ -394,19 +405,19 @@ fn pof_challenge_is_bound_to_message() {
       key: vec![],
     })
     .is_some());
-  assert_valid(verify_pof(&address, POF_P2TR_MESSAGE, &psbt));
+  assert_valid(verify_psbt(&address, POF_P2TR_MESSAGE, &psbt));
   assert!(matches!(
-    verify_pof(&address, "different message", &psbt),
+    verify_psbt(&address, "different message", &psbt),
     Verification::Invalid(Error::ToSignInvalid)
   ));
 
-  assert_valid(verify_pof_encoded(
+  assert_valid(verify_pof(
     &addr(POF_P2TR_ADDRESS),
     POF_P2TR_MESSAGE,
     POF_P2TR_SIGNATURE,
   ));
   assert!(matches!(
-    verify_pof_encoded(
+    verify_pof(
       &addr(POF_P2TR_ADDRESS),
       "different message",
       POF_P2TR_SIGNATURE
@@ -447,7 +458,7 @@ fn pof_codeseparator_check_is_independent_of_input_order() {
   // The first proof input is uninterpretable, but must not hide the
   // required-rule violation in the second.
   assert!(matches!(
-    verify_pof(&address, POF_P2TR_MESSAGE, &psbt),
+    verify_psbt(&address, POF_P2TR_MESSAGE, &psbt),
     Verification::Invalid(Error::CodeSeparator)
   ));
 
@@ -455,7 +466,7 @@ fn pof_codeseparator_check_is_independent_of_input_order() {
   reversed.unsigned_tx.input.swap(1, 2);
   reversed.inputs.swap(1, 2);
   assert!(matches!(
-    verify_pof(&address, POF_P2TR_MESSAGE, &reversed),
+    verify_psbt(&address, POF_P2TR_MESSAGE, &reversed),
     Verification::Invalid(Error::CodeSeparator)
   ));
 }
@@ -469,14 +480,14 @@ fn pof_bare_codeseparator_script_is_invalid() {
   let (address, mut psbt) = pof_with_bare_proof_input(codeseparator_script);
 
   assert!(matches!(
-    verify_pof(&address, POF_P2TR_MESSAGE, &psbt),
+    verify_psbt(&address, POF_P2TR_MESSAGE, &psbt),
     Verification::Invalid(Error::CodeSeparator)
   ));
 
   // Required rules also precede the upgradeable version rule for PoF.
   psbt.unsigned_tx.version = Version(3);
   assert!(matches!(
-    verify_pof(&address, POF_P2TR_MESSAGE, &psbt),
+    verify_psbt(&address, POF_P2TR_MESSAGE, &psbt),
     Verification::Invalid(Error::CodeSeparator)
   ));
 }
@@ -493,7 +504,7 @@ fn pof_bare_codeseparator_byte_in_pushed_data_is_not_an_opcode() {
     .into_script();
   let (address, psbt) = pof_with_bare_proof_input(script);
 
-  let result = verify_pof(&address, POF_P2TR_MESSAGE, &psbt);
+  let result = verify_psbt(&address, POF_P2TR_MESSAGE, &psbt);
   assert!(
     matches!(result, Verification::Inconclusive),
     "got {result:?}"
@@ -538,12 +549,15 @@ fn pof_same_txid_non_witness_utxo_fallback() {
     .assume_checked();
 
   let sign = || {
-    sign_pof(
-      &address,
-      POF_P2TR_MESSAGE,
-      &[PrivateKey::from_wif(POF_P2TR_CHALLENGE_KEY).unwrap()],
-      None,
-      &proof_inputs,
+    Psbt::try_from(
+      sign_pof(
+        &address,
+        POF_P2TR_MESSAGE,
+        &[PrivateKey::from_wif(POF_P2TR_CHALLENGE_KEY).unwrap()],
+        None,
+        &proof_inputs,
+      )
+      .unwrap(),
     )
     .unwrap()
   };
@@ -552,7 +566,7 @@ fn pof_same_txid_non_witness_utxo_fallback() {
   let mut psbt = sign();
   psbt.inputs[2].non_witness_utxo = None;
   assert!(matches!(
-    verify_pof(&address, POF_P2TR_MESSAGE, &psbt),
+    verify_psbt(&address, POF_P2TR_MESSAGE, &psbt),
     Verification::Valid { .. }
   ));
   // neither input carries the previous transaction
@@ -560,7 +574,7 @@ fn pof_same_txid_non_witness_utxo_fallback() {
   psbt.inputs[1].non_witness_utxo = None;
   psbt.inputs[2].non_witness_utxo = None;
   assert!(matches!(
-    verify_pof(&address, POF_P2TR_MESSAGE, &psbt),
+    verify_psbt(&address, POF_P2TR_MESSAGE, &psbt),
     Verification::Invalid(Error::ToSignInvalid)
   ));
 
@@ -573,7 +587,7 @@ fn pof_same_txid_non_witness_utxo_fallback() {
   psbt.inputs[1].non_witness_utxo = Some(wrong_tx);
   psbt.inputs[2].non_witness_utxo = None;
   assert!(matches!(
-    verify_pof(&address, POF_P2TR_MESSAGE, &psbt),
+    verify_psbt(&address, POF_P2TR_MESSAGE, &psbt),
     Verification::Invalid(Error::ToSignInvalid)
   ));
 }
@@ -594,12 +608,15 @@ fn pof_duplicate_outpoint_is_rejected() {
   )
   .is_err());
 
-  let mut psbt = sign_pof(
-    &address,
-    POF_P2TR_MESSAGE,
-    &[PrivateKey::from_wif(POF_P2TR_CHALLENGE_KEY).unwrap()],
-    None,
-    &[proof_input],
+  let mut psbt = Psbt::try_from(
+    sign_pof(
+      &address,
+      POF_P2TR_MESSAGE,
+      &[PrivateKey::from_wif(POF_P2TR_CHALLENGE_KEY).unwrap()],
+      None,
+      &[proof_input],
+    )
+    .unwrap(),
   )
   .unwrap();
   psbt
@@ -609,7 +626,7 @@ fn pof_duplicate_outpoint_is_rejected() {
   psbt.inputs.push(psbt.inputs[1].clone());
 
   assert!(matches!(
-    verify_pof(&address, POF_P2TR_MESSAGE, &psbt),
+    verify_psbt(&address, POF_P2TR_MESSAGE, &psbt),
     Verification::Invalid(Error::ToSignInvalid)
   ));
 }
@@ -621,14 +638,14 @@ fn pof_structure_and_utxo_rules_are_enforced() {
   let (address, mut psbt) = base();
   psbt.unsigned_tx.input[1].previous_output = OutPoint::default();
   assert!(matches!(
-    verify_pof(&address, POF_P2TR_MESSAGE, &psbt),
+    verify_psbt(&address, POF_P2TR_MESSAGE, &psbt),
     Verification::Invalid(Error::ToSignInvalid)
   ));
 
   let (address, mut psbt) = base();
   psbt.outputs.pop();
   assert!(matches!(
-    verify_pof(&address, POF_P2TR_MESSAGE, &psbt),
+    verify_psbt(&address, POF_P2TR_MESSAGE, &psbt),
     Verification::Invalid(Error::ToSignInvalid)
   ));
 
@@ -638,31 +655,34 @@ fn pof_structure_and_utxo_rules_are_enforced() {
     .push_slice([1])
     .into_script();
   assert!(matches!(
-    verify_pof(&address, POF_P2TR_MESSAGE, &psbt),
+    verify_psbt(&address, POF_P2TR_MESSAGE, &psbt),
     Verification::Invalid(Error::ToSignInvalid)
   ));
 
   let (address, mut psbt) = base();
   psbt.inputs[0].witness_utxo = None;
   assert!(matches!(
-    verify_pof(&address, POF_P2TR_MESSAGE, &psbt),
+    verify_psbt(&address, POF_P2TR_MESSAGE, &psbt),
     Verification::Invalid(Error::ToSignInvalid)
   ));
 
   let legacy_address = Address::from_str(LEGACY_ADDRESS).unwrap().assume_checked();
-  let mut legacy = sign_pof(
-    &legacy_address,
-    "foo",
-    &[PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap()],
-    None,
-    &[pof_p2tr_proof_input()],
+  let mut legacy = Psbt::try_from(
+    sign_pof(
+      &legacy_address,
+      "foo",
+      &[PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap()],
+      None,
+      &[pof_p2tr_proof_input()],
+    )
+    .unwrap(),
   )
   .unwrap();
   let to_spend = create_to_spend(&legacy_address, "foo");
   legacy.inputs[0].witness_utxo = Some(to_spend.output[0].clone());
   legacy.inputs[0].non_witness_utxo = None;
   assert!(matches!(
-    verify_pof(&legacy_address, "foo", &legacy),
+    verify_psbt(&legacy_address, "foo", &legacy),
     Verification::Invalid(Error::ToSignInvalid)
   ));
 }
@@ -672,7 +692,7 @@ fn transaction_weight_is_enforced_for_full_and_pof() {
   let (address, mut full) = full_p2wpkh_to_sign();
   full.input[0].witness.push(vec![0; 4_000_000]);
   assert!(matches!(
-    verify_full(&address, "foo", &full),
+    verify_transaction(&address, "foo", &full),
     Verification::Invalid(Error::ToSignInvalid)
   ));
 
@@ -686,7 +706,7 @@ fn transaction_weight_is_enforced_for_full_and_pof() {
     .unwrap()
     .push(vec![0; 4_000_000]);
   assert!(matches!(
-    verify_pof(&address, POF_P2TR_MESSAGE, &oversized_pof),
+    verify_psbt(&address, POF_P2TR_MESSAGE, &oversized_pof),
     Verification::Invalid(Error::ToSignInvalid)
   ));
 
@@ -707,7 +727,7 @@ fn transaction_weight_is_enforced_for_full_and_pof() {
     bitcoin::Weight::MAX_BLOCK
   );
   assert!(matches!(
-    verify_pof(&address, POF_P2TR_MESSAGE, &exact_pof),
+    verify_psbt(&address, POF_P2TR_MESSAGE, &exact_pof),
     Verification::Invalid(Error::InvalidWitness)
   ));
 
@@ -726,7 +746,7 @@ fn transaction_weight_is_enforced_for_full_and_pof() {
     exact_unsigned.unsigned_tx.weight(),
     bitcoin::Weight::MAX_BLOCK
   );
-  assert_valid(verify_pof(&address, POF_P2TR_MESSAGE, &exact_unsigned));
+  assert_valid(verify_psbt(&address, POF_P2TR_MESSAGE, &exact_unsigned));
 
   let mut over_unsigned = pof;
   over_unsigned.unsigned_tx.input[0].script_sig =
@@ -734,7 +754,7 @@ fn transaction_weight_is_enforced_for_full_and_pof() {
   over_unsigned.inputs[0].final_script_sig = Some(ScriptBuf::new());
   assert!(over_unsigned.unsigned_tx.weight() > bitcoin::Weight::MAX_BLOCK);
   assert!(matches!(
-    verify_pof(&address, POF_P2TR_MESSAGE, &over_unsigned),
+    verify_psbt(&address, POF_P2TR_MESSAGE, &over_unsigned),
     Verification::Invalid(Error::ToSignInvalid)
   ));
 }
@@ -768,7 +788,7 @@ fn excessive_pof_input_count_is_inconclusive() {
     .outputs
     .push(exact_malformed.outputs[0].clone());
   assert!(matches!(
-    verify_pof_encoded(
+    verify_pof(
       &addr(SEGWIT_ADDRESS),
       POF_P2TR_MESSAGE,
       &encoded(&exact_malformed)
@@ -776,7 +796,7 @@ fn excessive_pof_input_count_is_inconclusive() {
     Verification::Invalid(Error::ToSignInvalid)
   ));
   assert!(matches!(
-    verify_pof(&address, POF_P2TR_MESSAGE, &exact_malformed),
+    verify_psbt(&address, POF_P2TR_MESSAGE, &exact_malformed),
     Verification::Invalid(Error::ToSignInvalid)
   ));
 
@@ -787,11 +807,11 @@ fn excessive_pof_input_count_is_inconclusive() {
   assert_eq!(psbt.unsigned_tx.input.len(), MAX_PROOF_INPUTS + 1);
 
   assert!(matches!(
-    verify_pof_encoded(&addr(SEGWIT_ADDRESS), POF_P2TR_MESSAGE, &encoded(&psbt)),
+    verify_pof(&addr(SEGWIT_ADDRESS), POF_P2TR_MESSAGE, &encoded(&psbt)),
     Verification::Inconclusive
   ));
   assert!(matches!(
-    verify_pof(&address, POF_P2TR_MESSAGE, &psbt),
+    verify_psbt(&address, POF_P2TR_MESSAGE, &psbt),
     Verification::Inconclusive
   ));
 
@@ -803,11 +823,11 @@ fn excessive_pof_input_count_is_inconclusive() {
     .push(psbt.unsigned_tx.output[0].clone());
   psbt.outputs.push(psbt.outputs[0].clone());
   assert!(matches!(
-    verify_pof_encoded(&addr(SEGWIT_ADDRESS), POF_P2TR_MESSAGE, &encoded(&psbt)),
+    verify_pof(&addr(SEGWIT_ADDRESS), POF_P2TR_MESSAGE, &encoded(&psbt)),
     Verification::Inconclusive
   ));
   assert!(matches!(
-    verify_pof(&address, POF_P2TR_MESSAGE, &psbt),
+    verify_psbt(&address, POF_P2TR_MESSAGE, &psbt),
     Verification::Inconclusive
   ));
 }
@@ -826,11 +846,11 @@ fn encoded_pof_with_two_outputs_is_invalid() {
     general_purpose::STANDARD.encode(psbt.serialize())
   );
   assert!(matches!(
-    verify_pof_encoded(&address, POF_P2TR_MESSAGE, &encoded),
+    verify_pof(&address, POF_P2TR_MESSAGE, &encoded),
     Verification::Invalid(Error::ToSignInvalid)
   ));
   assert!(matches!(
-    verify_pof(&address, POF_P2TR_MESSAGE, &psbt),
+    verify_psbt(&address, POF_P2TR_MESSAGE, &psbt),
     Verification::Invalid(Error::ToSignInvalid)
   ));
 }
@@ -906,7 +926,7 @@ fn pof_required_failure_precedes_earlier_inconclusive_input() {
   psbt.inputs[2].final_script_witness = Some(Witness::from_slice(&tampered));
 
   assert!(matches!(
-    verify_pof(&address, POF_P2TR_MESSAGE, &psbt),
+    verify_psbt(&address, POF_P2TR_MESSAGE, &psbt),
     Verification::Invalid(Error::SignatureInvalid { .. })
   ));
 }
@@ -917,7 +937,7 @@ fn conflicting_utxo_fields_are_rejected() {
     opcodes::all::OP_PUSHNUM_1.to_u8(),
   ]));
   assert!(matches!(
-    verify_pof(&address, POF_P2TR_MESSAGE, &psbt),
+    verify_psbt(&address, POF_P2TR_MESSAGE, &psbt),
     Verification::Inconclusive
   ));
 
@@ -935,7 +955,7 @@ fn conflicting_utxo_fields_are_rejected() {
   });
 
   assert!(matches!(
-    verify_pof(&address, POF_P2TR_MESSAGE, &conflicting),
+    verify_psbt(&address, POF_P2TR_MESSAGE, &conflicting),
     Verification::Invalid(Error::ToSignInvalid)
   ));
   assert!(matches!(

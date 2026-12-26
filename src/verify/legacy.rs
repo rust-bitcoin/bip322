@@ -1,26 +1,26 @@
 use super::*;
 
-/// Verifies a BIP-137 legacy proof from a Base64 string encoding.
+/// Verifies a Base64-encoded BIP-137 legacy signature.
 ///
 /// Per BIP-322 v2.2.0, legacy signatures are restricted to P2PKH addresses
 /// with recovery flags `27..=34`. Returns [`Verification::Valid`] (with zero
 /// time and age) on success and [`Verification::Invalid`] on any failure.
-pub fn verify_legacy_encoded(
+pub fn verify_legacy(
   address: &Address,
   message: impl AsRef<[u8]>,
   signature: &str,
 ) -> Verification {
   match decode_legacy_signature(signature) {
-    Ok(signature) => verify_legacy(address, message, &signature),
+    Ok(signature) => verify_legacy_signature(address, message, &signature),
     Err(error) => Verification::Invalid(error),
   }
 }
 
-/// Verifies a BIP-137 legacy proof from a typed [`MessageSignature`].
+/// Verifies a decoded BIP-137 legacy [`MessageSignature`].
 ///
 /// Per BIP-322 v2.2.0, legacy signatures are restricted to P2PKH addresses.
 /// Never returns [`Verification::Inconclusive`].
-pub fn verify_legacy(
+pub fn verify_legacy_signature(
   address: &Address,
   message: impl AsRef<[u8]>,
   signature: &MessageSignature,
