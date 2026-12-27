@@ -33,6 +33,26 @@ pub enum Verification {
   Invalid(Error),
 }
 
+/// Detailed result from [`verify_detailed`] or [`crate::compat::verify_detailed`],
+/// pairing the detected variant and [`Verification`] verdict with any UTXOs
+/// claimed by a valid proof-of-funds signature.
+#[must_use]
+#[derive(Debug)]
+pub struct VerifyReport<V = Variant> {
+  /// The detected signature variant (or compat format).
+  pub variant: V,
+  /// The verification verdict (`Valid`, `Inconclusive`, or `Invalid`).
+  pub verification: Verification,
+  /// Proven UTXOs resolved from a valid [`Variant::ProofOfFunds`] PSBT without
+  /// re-decoding the signature. Empty unless `verification` is
+  /// [`Verification::Valid`] for a proof-of-funds signature.
+  ///
+  /// **Important:** These UTXOs are self-reported by the prover. Always
+  /// independently confirm every outpoint's existence, script, value, and
+  /// unspent status against the UTXO set.
+  pub claimed_utxos: Vec<ClaimedUtxo>,
+}
+
 /// Error returned by [`Verification::into_result`] when a verification did
 /// not succeed. Unlike a plain `Result<(), Error>`, this never conflates
 /// [`Verification::Inconclusive`] with [`Verification::Invalid`].
@@ -139,7 +159,9 @@ impl Verification {
 /// Simple signatures are restricted to native SegWit addresses (`P2WPKH`,
 /// `P2WSH`, `P2TR`) without timelocks. Verification binds `address`'s
 /// `scriptPubKey`, not its network prefix; callers requiring a particular
-/// network must check `address` themselves (e.g. `Address::require_network`).
+/// network must check `address` themselves (e.g.
+/// `Address::from_str(s)?.require_network(network)?`), while network-agnostic
+/// verifiers (websites, CLIs) can use `Address::from_str(s)?.assume_checked()`.
 pub fn verify_simple(
   address: &Address,
   message: impl AsRef<[u8]>,
@@ -175,7 +197,9 @@ pub fn verify_full(address: &Address, message: impl AsRef<[u8]>, to_sign: &str) 
 /// **not** mean those UTXOs exist, are unspent, or belong to the claim on any
 /// blockchain. Callers must verify each proven outpoint against the UTXO set.
 ///
-/// See [`verify_psbt`] for how each proven input's previous output is resolved.
+/// See [`verify_pof_with_utxos`] to obtain the claimed UTXOs in the same pass
+/// without re-decoding the PSBT, and [`verify_psbt`] for how each proven
+/// input's previous output is resolved.
 ///
 /// A malformed encoding is reported as [`Verification::Invalid`], like any
 /// other failed check. A proof with more than [`MAX_PROOF_INPUTS`] inputs or
@@ -183,10 +207,36 @@ pub fn verify_full(address: &Address, message: impl AsRef<[u8]>, to_sign: &str) 
 ///
 /// Verification binds `address`'s `scriptPubKey`, not its network prefix.
 pub fn verify_pof(address: &Address, message: impl AsRef<[u8]>, to_sign: &str) -> Verification {
+  verify_pof_inner(address, message, to_sign, false).0
+}
+
+/// Verifies a BIP-322 proof-of-funds signature and returns the proven UTXOs
+/// resolved from the PSBT without decoding it a second time.
+///
+/// The returned `Vec<ClaimedUtxo>` is populated only when the verdict is
+/// [`Verification::Valid`], and is empty on `Inconclusive` or `Invalid`.
+///
+/// **Important:** These UTXOs are self-reported by the prover. Always
+/// independently confirm every returned outpoint's existence, script, value,
+/// and unspent status against the UTXO set.
+pub fn verify_pof_with_utxos(
+  address: &Address,
+  message: impl AsRef<[u8]>,
+  to_sign: &str,
+) -> (Verification, Vec<ClaimedUtxo>) {
+  verify_pof_inner(address, message, to_sign, true)
+}
+
+fn verify_pof_inner(
+  address: &Address,
+  message: impl AsRef<[u8]>,
+  to_sign: &str,
+  collect_utxos: bool,
+) -> (Verification, Vec<ClaimedUtxo>) {
   match decode_pof(to_sign) {
-    Ok(Some(psbt)) => verify_psbt(address, message, &psbt),
-    Ok(None) => Verification::Inconclusive,
-    Err(error) => Verification::Invalid(error),
+    Ok(Some(psbt)) => verify_psbt_inner(address, message, &psbt, collect_utxos),
+    Ok(None) => (Verification::Inconclusive, Vec::new()),
+    Err(error) => (Verification::Invalid(error), Vec::new()),
   }
 }
 
@@ -206,18 +256,46 @@ pub fn verify_pof(address: &Address, message: impl AsRef<[u8]>, to_sign: &str) -
 ///   [`Error::InvalidRecoveryFlag`]), an exact non-empty consensus
 ///   `Transaction` selects Full, and everything else is verified as Simple.
 ///
+/// Verification binds `address`'s `scriptPubKey`, not its network prefix:
+/// single-network services should parse with
+/// `Address::from_str(s)?.require_network(network)?`, while network-agnostic
+/// verifiers (websites, CLIs) can use `Address::from_str(s)?.assume_checked()`.
+///
 /// For non-standard wallet encodings (such as Xverse P2SH-P2WPKH simple
 /// witnesses or BIP-137 SegWit flags `35..=42`), see [`crate::compat::verify`].
 ///
 /// **Proof of funds caveat:** if [`Variant::ProofOfFunds`] is returned, a
 /// `Valid` verdict only checks signatures over claimed UTXO data, not that the
-/// UTXOs exist or are unspent on-chain.
+/// UTXOs exist or are unspent on-chain. Use [`verify_detailed`] to inspect
+/// claimed UTXOs without re-decoding the PSBT.
 pub fn verify(
   address: &Address,
   message: impl AsRef<[u8]>,
   signature: &str,
 ) -> (Variant, Verification) {
-  verify_auto(address, message, signature, false)
+  let report = verify_auto(address, message, signature, false, false);
+  (report.variant.variant(), report.verification)
+}
+
+/// Like [`verify`], but returns a [`VerifyReport`] that also includes the
+/// [`ClaimedUtxo`]s resolved from a valid [`Variant::ProofOfFunds`] signature
+/// without re-decoding the PSBT.
+///
+/// `claimed_utxos` is populated only when the verdict is [`Verification::Valid`]
+/// for a proof-of-funds proof, and is empty otherwise.
+///
+/// For non-standard wallet formats, see [`crate::compat::verify_detailed`].
+pub fn verify_detailed(
+  address: &Address,
+  message: impl AsRef<[u8]>,
+  signature: &str,
+) -> VerifyReport<Variant> {
+  let report = verify_auto(address, message, signature, false, true);
+  VerifyReport {
+    variant: report.variant.variant(),
+    verification: report.verification,
+    claimed_utxos: report.claimed_utxos,
+  }
 }
 
 /// Variant detected from an explicit BIP-322 prefix or Base64 PSBT magic.
@@ -277,32 +355,58 @@ pub(crate) fn classify_unprefixed(bytes: &[u8]) -> UnprefixedVariant {
   UnprefixedVariant::Simple
 }
 
-/// Shared auto-detection path for [`verify`] (`compat = false`) and
-/// [`crate::compat::verify`] (`compat = true`).
+/// Shared auto-detection path for [`verify`], [`verify_detailed`]
+/// (`compat = false`), and [`crate::compat::verify`] /
+/// [`crate::compat::verify_detailed`] (`compat = true`).
 pub(crate) fn verify_auto(
   address: &Address,
   message: impl AsRef<[u8]>,
   signature: &str,
   compat: bool,
-) -> (Variant, Verification) {
+  collect_utxos: bool,
+) -> VerifyReport<crate::compat::DetectedVariant> {
+  use crate::compat::DetectedVariant;
+
+  let report = |variant: DetectedVariant, verification: Verification| VerifyReport {
+    variant,
+    verification,
+    claimed_utxos: Vec::new(),
+  };
+
   if let Some(variant) = prefixed_or_pof_variant(signature) {
-    let verdict = match variant {
-      PrefixedVariant::Simple => verify_simple(address, message, signature),
-      PrefixedVariant::Full => verify_full(address, message, signature),
-      PrefixedVariant::ProofOfFunds => verify_pof(address, message, signature),
+    return match variant {
+      PrefixedVariant::Simple => report(
+        DetectedVariant::Standard(Variant::Simple),
+        verify_simple(address, message, signature),
+      ),
+      PrefixedVariant::Full => report(
+        DetectedVariant::Standard(Variant::Full),
+        verify_full(address, message, signature),
+      ),
+      PrefixedVariant::ProofOfFunds => {
+        let (verification, claimed_utxos) =
+          verify_pof_inner(address, message, signature, collect_utxos);
+        VerifyReport {
+          variant: DetectedVariant::Standard(Variant::ProofOfFunds),
+          verification,
+          claimed_utxos,
+        }
+      }
     };
-    return (variant.into_variant(), verdict);
   }
 
   if signature.len() > MAX_ENCODED_SIZE {
-    return (Variant::Simple, Verification::Invalid(Error::ToSignInvalid));
+    return report(
+      DetectedVariant::Standard(Variant::Simple),
+      Verification::Invalid(Error::ToSignInvalid),
+    );
   }
 
   let bytes = match general_purpose::STANDARD.decode(signature) {
     Ok(bytes) => bytes,
     Err(source) => {
-      return (
-        Variant::Simple,
+      return report(
+        DetectedVariant::Standard(Variant::Simple),
         Verification::Invalid(Error::SignatureDecode {
           source,
           signature: error::truncate_for_error(signature),
@@ -312,17 +416,30 @@ pub(crate) fn verify_auto(
   };
 
   if bytes.len() > MAX_ENCODING_SIZE {
-    return (Variant::Simple, Verification::Invalid(Error::ToSignInvalid));
+    return report(
+      DetectedVariant::Standard(Variant::Simple),
+      Verification::Invalid(Error::ToSignInvalid),
+    );
   }
 
   match classify_unprefixed(&bytes) {
     UnprefixedVariant::Legacy => {
-      let verdict = if compat {
-        crate::compat::verify_bip137_bytes(address, message, &bytes)
+      if compat {
+        let detected = match bytes[0] {
+          35..=38 => DetectedVariant::Bip137P2shP2wpkh,
+          39..=42 => DetectedVariant::Bip137P2wpkh,
+          _ => DetectedVariant::Standard(Variant::Legacy),
+        };
+        report(
+          detected,
+          crate::compat::verify_bip137_bytes(address, message, &bytes),
+        )
       } else {
-        verify_legacy_bytes(address, message, &bytes)
-      };
-      (Variant::Legacy, verdict)
+        report(
+          DetectedVariant::Standard(Variant::Legacy),
+          verify_legacy_bytes(address, message, &bytes),
+        )
+      }
     }
     UnprefixedVariant::Full => {
       let verdict = match decode_tx_bytes(address, &bytes, signature) {
@@ -330,18 +447,21 @@ pub(crate) fn verify_auto(
         Ok(None) => Verification::Inconclusive,
         Err(error) => Verification::Invalid(error),
       };
-      (Variant::Full, verdict)
+      report(DetectedVariant::Standard(Variant::Full), verdict)
     }
     UnprefixedVariant::Simple => {
       if compat && address.script_pubkey().is_p2sh() {
-        return (
-          Variant::Simple,
+        return report(
+          DetectedVariant::P2shSimple,
           crate::compat::verify_p2sh_simple_bytes(address, message, &bytes),
         );
       }
 
       if let Err(error) = require_simple_format(address) {
-        return (Variant::Simple, Verification::Invalid(error));
+        return report(
+          DetectedVariant::Standard(Variant::Simple),
+          Verification::Invalid(error),
+        );
       }
 
       let verdict = match decode_witness_bytes(address, &bytes) {
@@ -349,7 +469,7 @@ pub(crate) fn verify_auto(
         Ok(None) => Verification::Inconclusive,
         Err(error) => Verification::Invalid(error),
       };
-      (Variant::Simple, verdict)
+      report(DetectedVariant::Standard(Variant::Simple), verdict)
     }
   }
 }
@@ -368,15 +488,16 @@ pub fn verify_witness(
     return Verification::Invalid(error);
   }
 
+  let to_spend = create_to_spend(address, &message);
   let to_sign = create_to_sign_tx(
-    &create_to_spend(address, &message),
+    &to_spend,
     ScriptBuf::new(),
     signature.clone(),
     LockParams::default(),
   )
   .expect("to_spend from create_to_spend is valid");
 
-  verify_transaction(address, message, &to_sign)
+  verify_transaction_with_to_spend(&to_spend, &to_sign)
 }
 
 /// Verifies a decoded BIP-322 full `to_sign` [`Transaction`].
@@ -392,8 +513,15 @@ pub fn verify_transaction(
   to_sign: &Transaction,
 ) -> Verification {
   let to_spend = create_to_spend(address, &message);
+  verify_transaction_with_to_spend(&to_spend, to_sign)
+}
 
-  if !check_to_sign(&to_spend, to_sign) {
+/// Verifies `to_sign` against a pre-built `to_spend` challenge transaction.
+pub(crate) fn verify_transaction_with_to_spend(
+  to_spend: &Transaction,
+  to_sign: &Transaction,
+) -> Verification {
+  if !check_to_sign(to_spend, to_sign) {
     return Verification::Invalid(Error::ToSignInvalid);
   }
 
@@ -431,14 +559,41 @@ fn check_to_sign(to_spend: &Transaction, to_sign: &Transaction) -> bool {
 /// Note that the UTXO data is supplied by the prover: verification only
 /// checks that it is internally consistent and signed for. Callers must
 /// independently confirm on-chain that each outpoint exists with the claimed
-/// script and value.
+/// script and value. See [`verify_psbt_with_utxos`] to obtain the resolved
+/// [`ClaimedUtxo`]s alongside the verdict in a single pass.
 pub fn verify_psbt(address: &Address, message: impl AsRef<[u8]>, psbt: &Psbt) -> Verification {
+  verify_psbt_inner(address, message, psbt, false).0
+}
+
+/// Verifies a decoded BIP-322 proof-of-funds finalized [`Psbt`] and returns the
+/// resolved [`ClaimedUtxo`]s in a single pass.
+///
+/// The returned `Vec<ClaimedUtxo>` is populated only when the verdict is
+/// [`Verification::Valid`], and is empty on `Inconclusive` or `Invalid`.
+///
+/// **Important:** These UTXOs are self-reported by the prover. Always
+/// independently confirm every returned outpoint's existence, script, value,
+/// and unspent status against the UTXO set.
+pub fn verify_psbt_with_utxos(
+  address: &Address,
+  message: impl AsRef<[u8]>,
+  psbt: &Psbt,
+) -> (Verification, Vec<ClaimedUtxo>) {
+  verify_psbt_inner(address, message, psbt, true)
+}
+
+fn verify_psbt_inner(
+  address: &Address,
+  message: impl AsRef<[u8]>,
+  psbt: &Psbt,
+  collect_utxos: bool,
+) -> (Verification, Vec<ClaimedUtxo>) {
   // Legacy and third-party interpreter sighashes can require quadratic work.
   // Bound verification effort and report larger proofs as unverifiable rather
   // than returning a required-rule failure. This runs first, as it does for
   // an encoded proof before decoding, so both get the same verdict.
   if psbt.unsigned_tx.input.len() > MAX_PROOF_INPUTS {
-    return Verification::Inconclusive;
+    return (Verification::Inconclusive, Vec::new());
   }
 
   // The message is already a validator input and is bound by to_spend's
@@ -447,10 +602,10 @@ pub fn verify_psbt(address: &Address, message: impl AsRef<[u8]>, psbt: &Psbt) ->
   // present it must be UTF-8 and match the message.
   if let Some(val) = psbt.unknown.get(&signed_message_key()) {
     if std::str::from_utf8(val).is_err() {
-      return Verification::Invalid(Error::MessageNotUtf8);
+      return (Verification::Invalid(Error::MessageNotUtf8), Vec::new());
     }
     if val != message.as_ref() {
-      return Verification::Invalid(Error::ToSignInvalid);
+      return (Verification::Invalid(Error::ToSignInvalid), Vec::new());
     }
   }
 
@@ -463,27 +618,27 @@ pub fn verify_psbt(address: &Address, message: impl AsRef<[u8]>, psbt: &Psbt) ->
   let unsigned_tx = &psbt.unsigned_tx;
 
   if unsigned_tx.input.len() < 2 || unsigned_tx.input[0].previous_output != to_spend_outpoint {
-    return Verification::Invalid(Error::ToSignInvalid);
+    return (Verification::Invalid(Error::ToSignInvalid), Vec::new());
   }
   if let Err(error) = validate_psbt_structure(psbt) {
-    return Verification::Invalid(error);
+    return (Verification::Invalid(error), Vec::new());
   }
 
   if !is_bip322_output(&unsigned_tx.output) || unsigned_tx.weight() > bitcoin::Weight::MAX_BLOCK {
-    return Verification::Invalid(Error::ToSignInvalid);
+    return (Verification::Invalid(Error::ToSignInvalid), Vec::new());
   }
 
   let resolver = match PrevoutResolver::new(psbt) {
     Ok(resolver) => resolver,
-    Err(error) => return Verification::Invalid(error),
+    Err(error) => return (Verification::Invalid(error), Vec::new()),
   };
 
   // The challenge input spends the challenge output, so that is what it is
   // verified against. The PSBT's UTXO data for it only has to agree.
   match resolver.resolve(0) {
     Ok(prevout) if prevout == to_spend.output[0] => {}
-    Ok(_) => return Verification::Invalid(Error::ToSignInvalid),
-    Err(error) => return Verification::Invalid(error),
+    Ok(_) => return (Verification::Invalid(Error::ToSignInvalid), Vec::new()),
+    Err(error) => return (Verification::Invalid(error), Vec::new()),
   }
   let mut all_prevouts = Vec::with_capacity(unsigned_tx.input.len());
   all_prevouts.push(to_spend.output[0].clone());
@@ -492,12 +647,12 @@ pub fn verify_psbt(address: &Address, message: impl AsRef<[u8]>, psbt: &Psbt) ->
     match resolver.resolve(index) {
       Ok(prevout) => {
         let Some(sum) = checked_add_money(total, prevout.value) else {
-          return Verification::Invalid(Error::ToSignInvalid);
+          return (Verification::Invalid(Error::ToSignInvalid), Vec::new());
         };
         total = sum;
         all_prevouts.push(prevout);
       }
-      Err(error) => return Verification::Invalid(error),
+      Err(error) => return (Verification::Invalid(error), Vec::new()),
     }
   }
 
@@ -506,24 +661,43 @@ pub fn verify_psbt(address: &Address, message: impl AsRef<[u8]>, psbt: &Psbt) ->
     .collect();
   let to_sign = extract_tx_from_ref(psbt);
   if to_sign.weight() > bitcoin::Weight::MAX_BLOCK {
-    return Verification::Invalid(Error::ToSignInvalid);
+    return (Verification::Invalid(Error::ToSignInvalid), Vec::new());
   }
 
-  let spends = match parse_spends(&to_sign, &all_prevouts) {
-    Ok(spends) => spends,
-    Err(error) => return Verification::Invalid(error),
+  let verdict = {
+    let spends = match parse_spends(&to_sign, &all_prevouts) {
+      Ok(spends) => spends,
+      Err(error) => return (Verification::Invalid(error), Vec::new()),
+    };
+
+    // BIP174 requires the full previous transaction for every legacy input. It
+    // may be inherited from an earlier input spending the same transaction.
+    if spends
+      .iter()
+      .any(|spend| !spend.is_witness() && !has_non_witness[spend.input_index()])
+    {
+      return (Verification::Invalid(Error::ToSignInvalid), Vec::new());
+    }
+
+    verify_spends(&to_sign, &spends)
   };
 
-  // BIP174 requires the full previous transaction for every legacy input. It
-  // may be inherited from an earlier input spending the same transaction.
-  if spends
-    .iter()
-    .any(|spend| !spend.is_witness() && !has_non_witness[spend.input_index()])
-  {
-    return Verification::Invalid(Error::ToSignInvalid);
-  }
+  let claimed_utxos = if collect_utxos && verdict.is_valid() {
+    unsigned_tx
+      .input
+      .iter()
+      .skip(1)
+      .zip(all_prevouts.into_iter().skip(1))
+      .map(|(txin, prevout)| ClaimedUtxo {
+        outpoint: txin.previous_output,
+        prevout,
+      })
+      .collect()
+  } else {
+    Vec::new()
+  };
 
-  verify_spends(&to_sign, &spends)
+  (verdict, claimed_utxos)
 }
 
 /// Parses every input of `to_sign` against its previous output in

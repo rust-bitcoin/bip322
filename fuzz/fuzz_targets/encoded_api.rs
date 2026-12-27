@@ -123,27 +123,66 @@ fn check_all(
 
   for s in [simple_payload, full_payload, pof_payload, legacy_payload] {
     let (variant, verdict) = bip322::verify(addr, message, s);
+    let detailed = bip322::verify_detailed(addr, message, s);
+    assert_eq!(
+      detailed.variant, variant,
+      "verify_detailed variant mismatch"
+    );
+    assert_verdict_parity(&verdict, &detailed.verification, "verify_detailed parity");
+    if variant != bip322::Variant::ProofOfFunds || !verdict.is_valid() {
+      assert!(
+        detailed.claimed_utxos.is_empty(),
+        "claimed_utxos must be empty unless valid PoF"
+      );
+    }
+
     let (c_variant, c_verdict) = bip322::compat::verify(addr, message, s);
+    let c_detailed = bip322::compat::verify_detailed(addr, message, s);
+    assert_eq!(
+      c_detailed.variant, c_variant,
+      "compat verify_detailed variant mismatch"
+    );
+    assert_verdict_parity(
+      &c_verdict,
+      &c_detailed.verification,
+      "compat verify_detailed parity",
+    );
+    assert_eq!(
+      c_variant.variant(),
+      variant,
+      "compat detected variant family must match strict verify"
+    );
 
     // On non-compat addresses (P2TR, P2WSH, future witness versions), strict and
-    // compat auto-detection must agree on both variant and verdict for all payloads.
+    // compat auto-detection must agree on both variant family and verdict for all payloads.
     if is_non_compat_addr {
-      assert_eq!(variant, c_variant, "non-compat address variant mismatch");
       assert_verdict_parity(&verdict, &c_verdict, "non-compat address verdict parity");
     }
 
-    // Explicit BIP-322 prefixes must match both strict and compat verifiers.
+    // Explicit BIP-322 prefixes must match both strict and compat verifiers and remain strict.
     if s.starts_with(SIMPLE_SIGNATURE_PREFIX) {
       assert_eq!(variant, bip322::Variant::Simple);
-      assert_eq!(c_variant, bip322::Variant::Simple);
+      assert_eq!(
+        c_variant,
+        bip322::compat::DetectedVariant::Standard(bip322::Variant::Simple)
+      );
+      assert!(c_variant.is_strict());
       assert_verdict_parity(&verdict, &c_verdict, "compat smp prefix parity");
     } else if s.starts_with(FULL_SIGNATURE_PREFIX) {
       assert_eq!(variant, bip322::Variant::Full);
-      assert_eq!(c_variant, bip322::Variant::Full);
+      assert_eq!(
+        c_variant,
+        bip322::compat::DetectedVariant::Standard(bip322::Variant::Full)
+      );
+      assert!(c_variant.is_strict());
       assert_verdict_parity(&verdict, &c_verdict, "compat ful prefix parity");
     } else if s.starts_with(POF_SIGNATURE_PREFIX) {
       assert_eq!(variant, bip322::Variant::ProofOfFunds);
-      assert_eq!(c_variant, bip322::Variant::ProofOfFunds);
+      assert_eq!(
+        c_variant,
+        bip322::compat::DetectedVariant::Standard(bip322::Variant::ProofOfFunds)
+      );
+      assert!(c_variant.is_strict());
       assert_verdict_parity(&verdict, &c_verdict, "compat pof prefix parity");
     }
 
@@ -160,6 +199,14 @@ fn check_all(
       } else if typed.is_valid() {
         let utxos = claimed.expect("valid PoF must resolve claimed_utxos");
         assert!(!utxos.is_empty(), "valid PoF must claim at least one UTXO");
+        assert_eq!(
+          detailed.claimed_utxos, utxos,
+          "verify_detailed claimed_utxos must match Proof::claimed_utxos"
+        );
+        assert_eq!(
+          c_detailed.claimed_utxos, utxos,
+          "compat::verify_detailed claimed_utxos must match Proof::claimed_utxos"
+        );
         let total = utxos
           .iter()
           .try_fold(bitcoin::Amount::ZERO, |acc, utxo| {
@@ -181,7 +228,14 @@ fn check_all(
 
     let p2sh_direct = bip322::compat::verify_p2sh_simple(addr, message, s);
     let p2sh_upgraded = match bip322::compat::upgrade_p2sh_simple_to_full(addr, message, s) {
-      Ok(proof) => proof.verify(addr, message),
+      Ok(proof) => {
+        let verified = proof.verify(addr, message);
+        assert!(
+          verified.is_valid(),
+          "upgrade_p2sh_simple_to_full must only return Ok for valid proofs"
+        );
+        verified
+      }
       Err(err) => bip322::Verification::Invalid(err),
     };
     assert_verdict_parity(

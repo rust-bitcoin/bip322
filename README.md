@@ -70,11 +70,14 @@ assert!(parsed.verify(&address, message).is_valid());
 
 - `verify(&address, message, signature)` auto-detects `smp`/`ful`/`pof`
   prefixes and unprefixed legacy, full, proof-of-funds, or simple payloads and
-  returns `(Variant, Verification)`.
-- `verify_simple`, `verify_full`, `verify_pof`, and `verify_legacy` verify a
-  specific signature variant directly from a string.
-- `verify_witness`, `verify_transaction`, `verify_psbt`, and
-  `verify_legacy_signature` verify already-decoded `bitcoin` types directly.
+  returns `(Variant, Verification)`. Use `verify_detailed` to get a
+  `VerifyReport` that also includes resolved `claimed_utxos` for valid Proof of
+  Funds signatures without re-decoding the PSBT.
+- `verify_simple`, `verify_full`, `verify_pof`, `verify_pof_with_utxos`, and
+  `verify_legacy` verify a specific signature variant directly from a string.
+- `verify_witness`, `verify_transaction`, `verify_psbt`,
+  `verify_psbt_with_utxos`, and `verify_legacy_signature` verify already-decoded
+  `bitcoin` types directly.
 - All verifiers return `Verification` (`Valid { time, age }`, `Inconclusive`, or
   `Invalid(Error)`). Use `.is_valid()` to fail closed, or `.into_result()?` to
   convert to `Result<LockParams, VerifyError>`, which keeps `Inconclusive`
@@ -102,35 +105,43 @@ common non-standard wallet outputs:
 - **Xverse P2SH-P2WPKH simple witness:** Xverse `signMessage` with
   `protocol: "BIP322"` on a `3...` (`P2SH-P2WPKH`) address emits a bare 2-item
   witness `[sig, pubkey]` without the redeem script in `scriptSig`.
-  `compat::upgrade_p2sh_simple_to_full` converts it into a spec-compliant
-  `Proof::Full`, and `compat::verify_p2sh_simple` verifies it directly.
+  `compat::upgrade_p2sh_simple_to_full` verifies the signature and converts it
+  into a spec-compliant `Proof::Full`, and `compat::verify_p2sh_simple` verifies
+  it directly.
 - **BIP-137 SegWit ECDSA:** Xverse's default `signMessage` (and BIP-137
   `35..=42` wallets such as Trezor, Sparrow, or `protocol: "ECDSA"` signers)
   emits BIP-137 signatures with header flags `35..=38` (`P2SH-P2WPKH`) or
   `39..=42` (`P2WPKH`). `compat::verify_bip137` verifies flags `27..=42` on
   their matching address types.
-- **`compat::verify`:** deterministic auto-detection across all of the above
-  (explicit `smp`/`ful`/`pof` prefixes still verify strictly).
+- **`compat::verify` / `compat::verify_detailed`:** deterministic auto-detection
+  across all of the above (explicit `smp`/`ful`/`pof` prefixes still verify
+  strictly), returning `compat::DetectedVariant` (`Standard(Variant)`,
+  `P2shSimple`, `Bip137P2shP2wpkh`, `Bip137P2wpkh`) with `.is_strict()` and
+  `.variant()` helpers.
 
 ## Proof of Funds
 
 Offline proof-of-funds verification checks cryptographic validity against the
-UTXO data embedded in the PSBT. Use `Proof::claimed_utxos()` (returning
-`Vec<ClaimedUtxo>`) to extract the resolved `(outpoint, prevout)` pairs across
-both SegWit and legacy inputs, then independently confirm on-chain that every
-proven outpoint exists, is unspent, and matches the claimed `scriptPubKey` and
-`value`. UIs should label `Variant::ProofOfFunds` results as "signatures valid
-— UTXOs not checked on-chain" unless they have checked the UTXO set.
+UTXO data embedded in the PSBT. Use `verify_detailed`, `compat::verify_detailed`,
+`verify_pof_with_utxos`, `verify_psbt_with_utxos`, or `Proof::claimed_utxos()`
+to obtain the resolved `Vec<ClaimedUtxo>` `(outpoint, prevout)` pairs across
+both SegWit and legacy inputs without double-decoding, then independently confirm
+on-chain that every proven outpoint exists, is unspent, and matches the claimed
+`scriptPubKey` and `value`. UIs should label `Variant::ProofOfFunds` results as
+"signatures valid — UTXOs not checked on-chain" unless they have checked the
+UTXO set.
 
 ## Network
 
 A BIP-322 proof binds the `scriptPubKey`, not the network. The same proof can
 therefore verify for equivalent mainnet, testnet, or signet `scriptPubKey`s.
 
-Verifiers take `&Address` and do not check its network. Callers that require a
-particular network must enforce it when parsing, e.g.
+Verifiers take `&Address` and do not check its network. Single-network services
+must enforce the expected network when parsing, e.g.
 `Address::from_str(s)?.require_network(network)?` (or
-`address.is_valid_for_network(network)`).
+`address.is_valid_for_network(network)`). Network-agnostic verifiers (websites,
+CLIs, block explorers) can intentionally skip the network check with
+`Address::from_str(s)?.assume_checked()`.
 
 ## Limits
 
@@ -152,14 +163,17 @@ address-specific `Inconclusive` verdicts for over-limit witnesses.
 - from [bip322-js](https://github.com/ACken2/bip322-js/blob/main/test/Verifier.test.ts)
 - from [BIP-322](https://github.com/bitcoin/bips/blob/master/bip-0322.mediawiki#test-vectors)
 
-## Signing Randomness
+## Cargo Features
 
-Taproot key-path signing emits 64-byte `SIGHASH_DEFAULT` signatures by default
-(explicit `SIGHASH_ALL` PSBT inputs are still honored). By default, Schnorr
-signing is deterministic (`no_aux_rand`) so builds remain dependency-minimal
-and WASM-friendly. Enable the optional `rand` feature to supply fresh OS-seeded
-BIP-340 auxiliary randomness in `sign_*` and `sign_bip322_psbt_input` for
-side-channel defense in depth.
+- **`rand`** (off by default): supplies fresh OS-seeded BIP-340 auxiliary
+  randomness in `sign_*` and `sign_bip322_psbt_input` for side-channel defense
+  in depth. Without it, Schnorr signing is deterministic (`no_aux_rand`) so
+  builds remain dependency-minimal and WASM-friendly. Taproot key-path signing
+  emits 64-byte `SIGHASH_DEFAULT` signatures by default (explicit `SIGHASH_ALL`
+  PSBT inputs are still honored).
+- **`secp-lowmemory`** (off by default): forwards `bitcoin/secp-lowmemory` to
+  shrink libsecp256k1's precomputed tables (substantially reducing binary and
+  WASM bundle size at a small signing-speed trade-off).
 
 ## MSRV
 

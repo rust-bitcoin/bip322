@@ -1,6 +1,6 @@
 use super::fixtures::*;
 use super::*;
-use crate::compat;
+use crate::compat::{self, DetectedVariant};
 
 const XVERSE_P2SH_ADDRESS: &str = "3L1h99dovCEBpWR5WxYnnpjQbA2gqTmMdY";
 const XVERSE_P2SH_SIMPLE_WITNESS: &str =
@@ -68,8 +68,29 @@ fn xverse_p2sh_simple_witness_upgrades_and_verifies() {
   assert_eq!(reparsed.variant(), Variant::Full);
   assert_valid(reparsed.verify(&address, "hello"));
 
-  // Wrong message fails verification, and upgrading alone does not panic.
+  // Wrong message fails both verification and upgrade (upgrade verifies before returning Ok).
   assert!(compat::verify_p2sh_simple(&address, "wrong", XVERSE_P2SH_SIMPLE_WITNESS).is_invalid());
+  assert!(matches!(
+    compat::upgrade_p2sh_simple_to_full(&address, "wrong", XVERSE_P2SH_SIMPLE_WITNESS),
+    Err(Error::SignatureInvalid { .. })
+  ));
+
+  // Structurally valid 2-item witness with matching pubkey but forged ECDSA signature
+  // is rejected by both upgrade_p2sh_simple_to_full and upgrade_p2sh_simple_witness_to_full.
+  let mut forged_raw = general_purpose::STANDARD
+    .decode(XVERSE_P2SH_SIMPLE_WITNESS)
+    .unwrap();
+  let forged_witness = {
+    let w = crate::verify::decode::witness_from_bytes(&forged_raw).unwrap();
+    let mut sig = w[0].to_vec();
+    sig[10] ^= 0xff;
+    Witness::from_slice(&[sig.as_slice(), &w[1]])
+  };
+  forged_raw = bitcoin::consensus::serialize(&forged_witness);
+  let forged_b64 = general_purpose::STANDARD.encode(&forged_raw);
+  assert!(compat::upgrade_p2sh_simple_witness_to_full(&address, "hello", &forged_witness).is_err());
+  assert!(compat::upgrade_p2sh_simple_to_full(&address, "hello", &forged_b64).is_err());
+  assert!(compat::verify_p2sh_simple(&address, "hello", &forged_b64).is_invalid());
 }
 
 #[test]
@@ -156,8 +177,10 @@ fn bip137_segwit_and_p2pkh_flags_verify_in_compat_and_not_strict_legacy() {
     assert!((31..=34).contains(&flag));
     assert_valid(verify_legacy(&p2pkh, msg, &b64));
     assert_valid(compat::verify_bip137(&p2pkh, msg, &b64));
-    let (variant, verdict) = compat::verify(&p2pkh, msg, &b64);
-    assert_eq!(variant, Variant::Legacy);
+    let (detected, verdict) = compat::verify(&p2pkh, msg, &b64);
+    assert_eq!(detected, DetectedVariant::Standard(Variant::Legacy));
+    assert!(detected.is_strict());
+    assert_eq!(detected.variant(), Variant::Legacy);
     assert_valid(verdict);
   });
 
@@ -188,9 +211,11 @@ fn bip137_segwit_and_p2pkh_flags_verify_in_compat_and_not_strict_legacy() {
     // Strict auto-verifier does not fall back to BIP-137 SegWit.
     assert!(verify(&p2sh, msg, &b64).1.is_invalid());
 
-    // Compat auto-verifier detects it as Legacy and verifies.
-    let (variant, verdict) = compat::verify(&p2sh, msg, &b64);
-    assert_eq!(variant, Variant::Legacy);
+    // Compat auto-verifier reports the specific non-strict BIP-137 P2SH-P2WPKH format.
+    let (detected, verdict) = compat::verify(&p2sh, msg, &b64);
+    assert_eq!(detected, DetectedVariant::Bip137P2shP2wpkh);
+    assert!(!detected.is_strict());
+    assert_eq!(detected.variant(), Variant::Legacy);
     assert_valid(verdict);
   });
 
@@ -201,8 +226,10 @@ fn bip137_segwit_and_p2pkh_flags_verify_in_compat_and_not_strict_legacy() {
     assert!(verify_legacy(&p2wpkh, msg, &b64).is_invalid());
     assert!(compat::verify_bip137(&p2wpkh, msg, &b64).is_valid());
 
-    let (variant, verdict) = compat::verify(&p2wpkh, msg, &b64);
-    assert_eq!(variant, Variant::Legacy);
+    let (detected, verdict) = compat::verify(&p2wpkh, msg, &b64);
+    assert_eq!(detected, DetectedVariant::Bip137P2wpkh);
+    assert!(!detected.is_strict());
+    assert_eq!(detected.variant(), Variant::Legacy);
     assert_valid(verdict);
   });
 
@@ -248,39 +275,48 @@ fn compat_verify_handles_all_four_families_and_edge_cases() {
   let legacy_addr = addr(LEGACY_ADDRESS);
   let xverse_p2sh = addr(XVERSE_P2SH_ADDRESS);
 
-  // Standard simple, full, legacy all verify through compat::verify.
+  // Standard simple, full, legacy all verify through compat::verify as strict.
   let simple = sign_simple(&segwit, "m", &[pk(WIF_PRIVATE_KEY)], None)
     .unwrap()
     .to_string();
-  assert_eq!(compat::verify(&segwit, "m", &simple).0, Variant::Simple);
-  assert_valid(compat::verify(&segwit, "m", &simple).1);
+  let (detected, verdict) = compat::verify(&segwit, "m", &simple);
+  assert_eq!(detected, DetectedVariant::Standard(Variant::Simple));
+  assert!(detected.is_strict());
+  assert_valid(verdict);
 
   let full = sign_full(&segwit, "m", &[pk(WIF_PRIVATE_KEY)], None)
     .unwrap()
     .to_string();
-  assert_eq!(compat::verify(&segwit, "m", &full).0, Variant::Full);
-  assert_valid(compat::verify(&segwit, "m", &full).1);
+  let (detected, verdict) = compat::verify(&segwit, "m", &full);
+  assert_eq!(detected, DetectedVariant::Standard(Variant::Full));
+  assert!(detected.is_strict());
+  assert_valid(verdict);
 
   let legacy = sign_legacy(&legacy_addr, "m", &pk(WIF_PRIVATE_KEY))
     .unwrap()
     .to_string();
-  assert_eq!(
-    compat::verify(&legacy_addr, "m", &legacy).0,
-    Variant::Legacy
-  );
-  assert_valid(compat::verify(&legacy_addr, "m", &legacy).1);
+  let (detected, verdict) = compat::verify(&legacy_addr, "m", &legacy);
+  assert_eq!(detected, DetectedVariant::Standard(Variant::Legacy));
+  assert!(detected.is_strict());
+  assert_valid(verdict);
 
-  // Non-standard Xverse P2SH simple witness verifies via compat::verify.
-  let (variant, verdict) = compat::verify(&xverse_p2sh, "hello", XVERSE_P2SH_SIMPLE_WITNESS);
-  assert_eq!(variant, Variant::Simple);
+  // Non-standard Xverse P2SH simple witness verifies via compat::verify as non-strict P2shSimple.
+  let (detected, verdict) = compat::verify(&xverse_p2sh, "hello", XVERSE_P2SH_SIMPLE_WITNESS);
+  assert_eq!(detected, DetectedVariant::P2shSimple);
+  assert!(!detected.is_strict());
+  assert_eq!(detected.variant(), Variant::Simple);
   assert_valid(verdict);
 
   // Explicit BIP-322 prefixes are rejected by compat::verify_p2sh_simple /
   // upgrade_p2sh_simple_to_full and verified strictly by compat::verify.
   let prefixed_smp = format!("smp{XVERSE_P2SH_SIMPLE_WITNESS}");
-  assert!(compat::verify(&xverse_p2sh, "hello", &prefixed_smp)
-    .1
-    .is_invalid());
+  let (prefixed_detected, prefixed_verdict) = compat::verify(&xverse_p2sh, "hello", &prefixed_smp);
+  assert_eq!(
+    prefixed_detected,
+    DetectedVariant::Standard(Variant::Simple)
+  );
+  assert!(prefixed_detected.is_strict());
+  assert!(prefixed_verdict.is_invalid());
   assert!(matches!(
     compat::upgrade_p2sh_simple_to_full(&xverse_p2sh, "hello", &prefixed_smp),
     Err(Error::SignatureVariantMismatch { .. })
@@ -302,8 +338,8 @@ fn compat_verify_handles_all_four_families_and_edge_cases() {
   ));
 
   // Malformed Base64 on a P2SH address reports SignatureDecode, not SimpleFormatUnsupported.
-  let (variant, verdict) = compat::verify(&xverse_p2sh, "hello", "not-base64!!!");
-  assert_eq!(variant, Variant::Simple);
+  let (detected, verdict) = compat::verify(&xverse_p2sh, "hello", "not-base64!!!");
+  assert_eq!(detected, DetectedVariant::Standard(Variant::Simple));
   assert!(matches!(
     verdict,
     Verification::Invalid(Error::SignatureDecode { .. })
@@ -313,12 +349,63 @@ fn compat_verify_handles_all_four_families_and_edge_cases() {
   let huge_p2sh_witness = Witness::from_slice(&[vec![0xaa; 1000], vec![0xbb; 33]]);
   let huge_b64 =
     general_purpose::STANDARD.encode(bitcoin::consensus::serialize(&huge_p2sh_witness));
-  let (variant, verdict) = compat::verify(&xverse_p2sh, "hello", &huge_b64);
-  assert_eq!(variant, Variant::Simple);
+  let (detected, verdict) = compat::verify(&xverse_p2sh, "hello", &huge_b64);
+  assert_eq!(detected, DetectedVariant::P2shSimple);
   assert!(matches!(
     verdict,
     Verification::Invalid(Error::SimpleFormatUnsupported { .. })
   ));
+
+  // DetectedVariant::as_str, Display, is_strict, and variant cover every variant consistently.
+  for (detected, expected_str, strict, expected_variant) in [
+    (
+      DetectedVariant::Standard(Variant::Simple),
+      "simple",
+      true,
+      Variant::Simple,
+    ),
+    (
+      DetectedVariant::Standard(Variant::Full),
+      "full",
+      true,
+      Variant::Full,
+    ),
+    (
+      DetectedVariant::Standard(Variant::ProofOfFunds),
+      "pof",
+      true,
+      Variant::ProofOfFunds,
+    ),
+    (
+      DetectedVariant::Standard(Variant::Legacy),
+      "legacy",
+      true,
+      Variant::Legacy,
+    ),
+    (
+      DetectedVariant::P2shSimple,
+      "p2sh-simple",
+      false,
+      Variant::Simple,
+    ),
+    (
+      DetectedVariant::Bip137P2shP2wpkh,
+      "bip137-p2sh-p2wpkh",
+      false,
+      Variant::Legacy,
+    ),
+    (
+      DetectedVariant::Bip137P2wpkh,
+      "bip137-p2wpkh",
+      false,
+      Variant::Legacy,
+    ),
+  ] {
+    assert_eq!(detected.as_str(), expected_str);
+    assert_eq!(detected.to_string(), expected_str);
+    assert_eq!(detected.is_strict(), strict);
+    assert_eq!(detected.variant(), expected_variant);
+  }
 }
 
 #[test]
@@ -426,8 +513,8 @@ fn compat_bip137_and_p2sh_edge_cases() {
     compat::verify_p2sh_simple(&nested_p2sh, "hello", &exact_768_b64),
     Verification::Invalid(Error::InvalidWitness)
   ));
-  let (variant, verdict) = compat::verify(&nested_p2sh, "hello", &exact_768_b64);
-  assert_eq!(variant, Variant::Simple);
+  let (detected, verdict) = compat::verify(&nested_p2sh, "hello", &exact_768_b64);
+  assert_eq!(detected, DetectedVariant::P2shSimple);
   assert!(matches!(
     verdict,
     Verification::Invalid(Error::InvalidWitness)
@@ -444,21 +531,54 @@ fn compat_bip137_and_p2sh_edge_cases() {
 
   // compat::verify handles unprefixed Full and unprefixed PoF on P2SH addresses.
   let full_p2sh = sign_full(&nested_p2sh, "p2sh full", &[nested_key], None).unwrap();
-  let (variant, verdict) =
+  let (detected, verdict) =
     compat::verify(&nested_p2sh, "p2sh full", &full_p2sh.to_unprefixed_base64());
-  assert_eq!(variant, Variant::Full);
+  assert_eq!(detected, DetectedVariant::Standard(Variant::Full));
+  assert!(detected.is_strict());
   assert_valid(verdict);
 
+  let proof_input = pof_p2tr_proof_input();
   let pof_p2sh = sign_pof(
     &nested_p2sh,
     "p2sh pof",
     &[nested_key],
     None,
-    &[pof_p2tr_proof_input()],
+    std::slice::from_ref(&proof_input),
   )
   .unwrap();
-  let (variant, verdict) =
-    compat::verify(&nested_p2sh, "p2sh pof", &pof_p2sh.to_unprefixed_base64());
-  assert_eq!(variant, Variant::ProofOfFunds);
+  let pof_unprefixed = pof_p2sh.to_unprefixed_base64();
+  let (detected, verdict) = compat::verify(&nested_p2sh, "p2sh pof", &pof_unprefixed);
+  assert_eq!(detected, DetectedVariant::Standard(Variant::ProofOfFunds));
+  assert!(detected.is_strict());
   assert_valid(verdict);
+
+  // compat::verify_detailed surfaces claimed UTXOs for valid PoF without re-decoding,
+  // and leaves claimed_utxos empty for invalid PoF or non-PoF proofs.
+  let report = compat::verify_detailed(&nested_p2sh, "p2sh pof", &pof_unprefixed);
+  assert_eq!(
+    report.variant,
+    DetectedVariant::Standard(Variant::ProofOfFunds)
+  );
+  assert_valid(report.verification);
+  assert_eq!(
+    report.claimed_utxos,
+    vec![ClaimedUtxo {
+      outpoint: proof_input.outpoint,
+      prevout: proof_input.prevout,
+    }]
+  );
+
+  let bad_pof = compat::verify_detailed(&nested_p2sh, "wrong message", &pof_unprefixed);
+  assert_eq!(
+    bad_pof.variant,
+    DetectedVariant::Standard(Variant::ProofOfFunds)
+  );
+  assert!(bad_pof.verification.is_invalid());
+  assert!(bad_pof.claimed_utxos.is_empty());
+
+  let compat_report = compat::verify_detailed(&xverse_p2sh, "hello", XVERSE_P2SH_SIMPLE_WITNESS);
+  assert_eq!(compat_report.variant, DetectedVariant::P2shSimple);
+  assert!(!compat_report.variant.is_strict());
+  assert_valid(compat_report.verification);
+  assert!(compat_report.claimed_utxos.is_empty());
 }

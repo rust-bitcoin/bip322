@@ -304,7 +304,11 @@ fn unprefixed_valid_simple_witness_colliding_with_transaction_classifies_as_simp
 
   let (compat_variant, compat_verdict) =
     crate::compat::verify(&p2tr_addr, "collision test", &unprefixed);
-  assert_eq!(compat_variant, Variant::Simple);
+  assert_eq!(
+    compat_variant,
+    crate::compat::DetectedVariant::Standard(Variant::Simple)
+  );
+  assert!(compat_variant.is_strict());
   assert_valid(compat_verdict);
 }
 
@@ -1265,4 +1269,62 @@ fn proof_claimed_utxos_resolves_segwit_legacy_and_inherited_non_witness_utxos() 
     Proof::ProofOfFunds(single).claimed_utxos(),
     Err(Error::ToSignInvalid)
   ));
+
+  // verify_detailed, verify_pof_with_utxos, and verify_psbt_with_utxos return
+  // the exact claimed UTXOs in a single pass when Valid, and empty otherwise.
+  let pof_addr = addr(POF_P2TR_ADDRESS);
+  let pof_str = inherited_proof.to_string();
+
+  let report = verify_detailed(&pof_addr, POF_P2TR_MESSAGE, &pof_str);
+  assert_eq!(report.variant, Variant::ProofOfFunds);
+  assert_valid(report.verification);
+  assert_eq!(report.claimed_utxos, expected);
+
+  let (verdict, utxos) = verify_pof_with_utxos(&pof_addr, POF_P2TR_MESSAGE, &pof_str);
+  assert_valid(verdict);
+  assert_eq!(utxos, expected);
+
+  let (verdict, utxos) = verify_psbt_with_utxos(
+    &pof_addr,
+    POF_P2TR_MESSAGE,
+    inherited_proof.as_psbt().unwrap(),
+  );
+  assert_valid(verdict);
+  assert_eq!(utxos, expected);
+
+  // Invalid PoF (wrong message) returns empty claimed_utxos.
+  let invalid_report = verify_detailed(&pof_addr, "wrong message", &pof_str);
+  assert_eq!(invalid_report.variant, Variant::ProofOfFunds);
+  assert!(invalid_report.verification.is_invalid());
+  assert!(invalid_report.claimed_utxos.is_empty());
+  let (invalid_verdict, invalid_utxos) = verify_pof_with_utxos(&pof_addr, "wrong", &pof_str);
+  assert!(invalid_verdict.is_invalid());
+  assert!(invalid_utxos.is_empty());
+
+  // Inconclusive PoF (unknown witness version on a proven input) returns empty claimed_utxos.
+  let (inc_addr, mut inc_psbt) = pof_with_p2wpkh_challenge(&[pof_p2tr_proof_input()]);
+  inc_psbt.inputs[1]
+    .witness_utxo
+    .as_mut()
+    .unwrap()
+    .script_pubkey =
+    ScriptBuf::from_hex("52200000000000000000000000000000000000000000000000000000000000000000")
+      .unwrap();
+  let (inc_verdict, inc_utxos) = verify_psbt_with_utxos(&inc_addr, POF_P2TR_MESSAGE, &inc_psbt);
+  assert!(inc_verdict.is_inconclusive());
+  assert!(inc_utxos.is_empty());
+  let inc_report = verify_detailed(
+    &inc_addr,
+    POF_P2TR_MESSAGE,
+    &Proof::ProofOfFunds(inc_psbt).to_string(),
+  );
+  assert_eq!(inc_report.variant, Variant::ProofOfFunds);
+  assert!(inc_report.verification.is_inconclusive());
+  assert!(inc_report.claimed_utxos.is_empty());
+
+  // Non-PoF proofs return empty claimed_utxos from verify_detailed.
+  let simple_report = verify_detailed(&addr(SEGWIT_ADDRESS), "msg", &simple.to_string());
+  assert_eq!(simple_report.variant, Variant::Simple);
+  assert_valid(simple_report.verification);
+  assert!(simple_report.claimed_utxos.is_empty());
 }

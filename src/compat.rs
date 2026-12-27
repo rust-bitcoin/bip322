@@ -19,11 +19,14 @@
 //!
 //! Use this module when you explicitly choose to accept those formats.
 //! Strict policy checks (such as requiring `Valid` and rejecting
-//! `Inconclusive`, or enforcing a Bitcoin network on `address`) are still up
-//! to the caller.
+//! `Inconclusive`, or enforcing a Bitcoin network on `address` via
+//! `Address::from_str(s)?.require_network(network)?` — or using
+//! `Address::from_str(s)?.assume_checked()` in network-agnostic verifiers)
+//! are still up to the caller.
 
 use super::*;
 use bitcoin::secp256k1::ecdsa::{RecoverableSignature, RecoveryId};
+use std::fmt;
 
 /// Maximum Base64 length accepted for a non-standard P2SH-P2WPKH simple
 /// witness. A valid 2-item P2SH-P2WPKH witness is ~107–150 bytes; 1024 bytes
@@ -32,17 +35,75 @@ use bitcoin::secp256k1::ecdsa::{RecoverableSignature, RecoveryId};
 const MAX_P2SH_SIMPLE_ENCODED_SIZE: usize = 1024;
 const MAX_P2SH_SIMPLE_DECODED_SIZE: usize = 768;
 
-/// Decodes an unprefixed Base64-encoded non-standard P2SH-P2WPKH simple
-/// witness (such as Xverse `signMessage` output with `protocol: "BIP322"` on
-/// a `3...` address) and upgrades it to a spec-compliant [`Proof::Full`].
+/// Signature format detected by [`verify`] and [`verify_detailed`], explicitly
+/// distinguishing spec-compliant BIP-322 / BIP-137 formats from non-standard
+/// wallet compatibility quirks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum DetectedVariant {
+  /// A spec-compliant BIP-322 (`Simple`, `Full`, `ProofOfFunds`) or BIP-137
+  /// P2PKH (`Legacy`, flags `27..=34`) signature.
+  Standard(Variant),
+  /// Non-standard unprefixed 2-item P2SH-P2WPKH simple witness (e.g. Xverse
+  /// `signMessage` with `protocol: "BIP322"` on a `3...` address).
+  P2shSimple,
+  /// Non-standard BIP-137 ECDSA signature for P2SH-P2WPKH (recovery flags
+  /// `35..=38`).
+  Bip137P2shP2wpkh,
+  /// Non-standard BIP-137 ECDSA signature for P2WPKH (recovery flags
+  /// `39..=42`).
+  Bip137P2wpkh,
+}
+
+impl DetectedVariant {
+  /// Whether this signature used a spec-compliant BIP-322 / BIP-137 P2PKH
+  /// format rather than a wallet compatibility quirk.
+  pub const fn is_strict(self) -> bool {
+    matches!(self, DetectedVariant::Standard(_))
+  }
+
+  /// The underlying [`Variant`] family (`Simple` for [`Self::P2shSimple`],
+  /// `Legacy` for BIP-137 SegWit flags, or the inner variant for
+  /// [`Self::Standard`]).
+  pub const fn variant(self) -> Variant {
+    match self {
+      DetectedVariant::Standard(variant) => variant,
+      DetectedVariant::P2shSimple => Variant::Simple,
+      DetectedVariant::Bip137P2shP2wpkh | DetectedVariant::Bip137P2wpkh => Variant::Legacy,
+    }
+  }
+
+  /// A short human-readable identifier (`"simple"`, `"full"`, `"pof"`,
+  /// `"legacy"`, `"p2sh-simple"`, `"bip137-p2sh-p2wpkh"`, `"bip137-p2wpkh"`).
+  pub const fn as_str(self) -> &'static str {
+    match self {
+      DetectedVariant::Standard(variant) => variant.as_str(),
+      DetectedVariant::P2shSimple => "p2sh-simple",
+      DetectedVariant::Bip137P2shP2wpkh => "bip137-p2sh-p2wpkh",
+      DetectedVariant::Bip137P2wpkh => "bip137-p2wpkh",
+    }
+  }
+}
+
+impl fmt::Display for DetectedVariant {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(self.as_str())
+  }
+}
+
+/// Decodes, verifies, and upgrades an unprefixed Base64-encoded non-standard
+/// P2SH-P2WPKH simple witness (such as Xverse `signMessage` output with
+/// `protocol: "BIP322"` on a `3...` address) into a spec-compliant
+/// [`Proof::Full`].
 ///
 /// Explicit BIP-322 prefixes (`smp`, `ful`, `pof`) are rejected with
 /// [`Error::SignatureVariantMismatch`] because prefixed signatures follow
 /// strict BIP-322 v2.2.0 rules (Xverse emits unprefixed Base64).
 ///
-/// The returned proof formats with the canonical `ful` prefix via
-/// `.to_string()`. This performs structural checks only — call
-/// [`Proof::verify`] or [`verify_p2sh_simple`] to verify the signature.
+/// The ECDSA signature is verified against `address` and `message` before
+/// returning `Ok(Proof)`, so any returned proof is guaranteed to pass strict
+/// [`Proof::verify`]. The returned proof formats with the canonical `ful`
+/// prefix via `.to_string()`.
 pub fn upgrade_p2sh_simple_to_full(
   address: &Address,
   message: impl AsRef<[u8]>,
@@ -57,16 +118,13 @@ pub fn upgrade_p2sh_simple_to_full(
   upgrade_p2sh_simple_witness_to_full(address, message, &witness)
 }
 
-/// Upgrades a decoded non-standard 2-item P2SH-P2WPKH [`Witness`]
+/// Verifies and upgrades a decoded non-standard 2-item P2SH-P2WPKH [`Witness`]
 /// (`[ecdsa_sig, pubkey]`) into a spec-compliant [`Proof::Full`] transaction.
 ///
 /// Derives the P2WPKH redeem script from the compressed public key in
 /// `witness[1]`, checks its P2SH hash against `address`, sets `scriptSig` to
-/// push that redeem script, and builds the `to_sign` transaction.
-///
-/// This performs structural checks only — it does not verify the ECDSA
-/// signature. Call [`Proof::verify`] or [`verify_p2sh_simple_witness`] to
-/// verify it.
+/// push that redeem script, builds the `to_sign` transaction, and verifies the
+/// ECDSA signature against `address` and `message` before returning `Ok(Proof)`.
 pub fn upgrade_p2sh_simple_witness_to_full(
   address: &Address,
   message: impl AsRef<[u8]>,
@@ -102,7 +160,13 @@ pub fn upgrade_p2sh_simple_witness_to_full(
   )?;
   validate_weight(&to_sign)?;
 
-  Ok(Proof::Full(to_sign))
+  match verify::verify_transaction_with_to_spend(&to_spend, &to_sign) {
+    Verification::Valid { .. } => Ok(Proof::Full(to_sign)),
+    Verification::Invalid(error) => Err(error),
+    // A Version(2) P2SH-P2WPKH spend is always decided by the dedicated P2WPKH
+    // verifier and never returns Inconclusive.
+    Verification::Inconclusive => Err(Error::ToSignInvalid),
+  }
 }
 
 /// Verifies an unprefixed Base64-encoded non-standard P2SH-P2WPKH simple
@@ -132,8 +196,8 @@ pub fn verify_p2sh_simple_witness(
   message: impl AsRef<[u8]>,
   witness: &Witness,
 ) -> Verification {
-  match upgrade_p2sh_simple_witness_to_full(address, &message, witness) {
-    Ok(proof) => proof.verify(address, message),
+  match upgrade_p2sh_simple_witness_to_full(address, message, witness) {
+    Ok(_) => Verification::valid(),
     Err(error) => Verification::Invalid(error),
   }
 }
@@ -201,25 +265,47 @@ pub fn verify_bip137_bytes(
 /// Detection is deterministic by structure and never retries on specific
 /// verification errors:
 /// - Explicit `smp`, `ful`, `pof` prefixes are verified strictly as that
-///   BIP-322 variant (no fallback to non-standard formats).
-/// - Unprefixed: PSBT magic -> Proof of Funds; exact consensus `Witness`
-///   encodings take precedence -> Simple (using [`verify_p2sh_simple_witness`]
-///   for 2-item witnesses on P2SH addresses, and strict [`verify_witness`]
-///   otherwise); otherwise 65 bytes with a BIP-137 flag (`27..=42`) ->
-///   [`Variant::Legacy`] (via [`verify_bip137_bytes`]); exact non-empty
-///   `Transaction` -> Full; everything else -> Simple.
+///   BIP-322 variant ([`DetectedVariant::Standard`], no fallback to
+///   non-standard formats).
+/// - Unprefixed: PSBT magic -> [`DetectedVariant::Standard`]`(`[`Variant::ProofOfFunds`]`)`;
+///   exact consensus `Witness` encodings take precedence ->
+///   [`DetectedVariant::P2shSimple`] on P2SH addresses (via
+///   [`verify_p2sh_simple_witness`]) and strict [`Variant::Simple`] otherwise;
+///   otherwise 65 bytes with a BIP-137 flag -> [`DetectedVariant::Standard`]`(`[`Variant::Legacy`]`)`
+///   for `27..=34`, [`DetectedVariant::Bip137P2shP2wpkh`] for `35..=38`, or
+///   [`DetectedVariant::Bip137P2wpkh`] for `39..=42`; exact non-empty
+///   `Transaction` -> [`DetectedVariant::Standard`]`(`[`Variant::Full`]`)`;
+///   everything else -> Simple (or [`DetectedVariant::P2shSimple`] on P2SH).
 ///
-/// Returns `(detected_variant, verdict)`. [`Variant::Legacy`] is reported for
-/// all BIP-137 ECDSA signatures (including SegWit flags `35..=42`), and
-/// [`Variant::Simple`] is reported for non-standard P2SH simple witnesses.
+/// Returns `(detected_variant, verdict)`. Use
+/// [`DetectedVariant::is_strict`] to distinguish spec-compliant proofs from
+/// wallet quirks, and [`verify_detailed`] to also inspect [`ClaimedUtxo`]s
+/// from a valid Proof of Funds without re-decoding the PSBT.
 ///
 /// For standard-only verification, use [`crate::verify`].
 pub fn verify(
   address: &Address,
   message: impl AsRef<[u8]>,
   signature: &str,
-) -> (Variant, Verification) {
-  verify::verify_auto(address, message, signature, true)
+) -> (DetectedVariant, Verification) {
+  let report = verify::verify_auto(address, message, signature, true, false);
+  (report.variant, report.verification)
+}
+
+/// Like [`verify`], but returns a [`VerifyReport`] that also includes the
+/// [`ClaimedUtxo`]s resolved from a valid [`Variant::ProofOfFunds`] signature
+/// without re-decoding the PSBT.
+///
+/// `claimed_utxos` is populated only when the verdict is [`Verification::Valid`]
+/// for a proof-of-funds proof, and is empty otherwise.
+///
+/// For standard-only verification, use [`crate::verify_detailed`].
+pub fn verify_detailed(
+  address: &Address,
+  message: impl AsRef<[u8]>,
+  signature: &str,
+) -> VerifyReport<DetectedVariant> {
+  verify::verify_auto(address, message, signature, true, true)
 }
 
 /// Bounded P2SH witness check used by [`verify`] on unprefixed P2SH inputs:
