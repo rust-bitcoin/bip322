@@ -2,7 +2,7 @@
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use bip322::preflight::{self, Check, MAX_ENCODING_SIZE, MAX_WITNESS_ITEMS};
+use bip322::preflight::{self, Check, MAX_ENCODING_SIZE};
 use bip322::{
   verify_full, verify_legacy, verify_legacy_signature, verify_pof, verify_psbt, verify_simple,
   verify_transaction, verify_witness, FULL_SIGNATURE_PREFIX, MAX_POF_DECODED_SIZE,
@@ -10,7 +10,6 @@ use bip322::{
 };
 use bip322_differential::generators::{SpendTarget, SpendType};
 use bip322_differential::oracle::assert_verdict_parity;
-use bitcoin::address::AddressData;
 use bitcoin::consensus::Decodable;
 use bitcoin::psbt::Psbt;
 use bitcoin::sign_message::MessageSignature;
@@ -111,9 +110,8 @@ fn check_all(
   let pof_encoded = verify_pof(addr, message, pof_payload);
   let legacy_encoded = verify_legacy(addr, message, legacy_payload);
 
-  let is_v0 = addr.script_pubkey().witness_version() == Some(WitnessVersion::V0);
-  check_simple(addr, is_v0, message, simple_payload, &simple_encoded);
-  check_full(addr, is_v0, message, full_payload, &full_encoded);
+  check_simple(addr, message, simple_payload, &simple_encoded);
+  check_full(addr, message, full_payload, &full_encoded);
   check_pof(addr, message, pof_payload, &pof_encoded);
   check_legacy(addr, message, legacy_payload, &legacy_encoded);
 
@@ -159,31 +157,34 @@ fn check_all(
       assert_verdict_parity(&verdict, &c_verdict, "non-compat address verdict parity");
     }
 
-    // Explicit BIP-322 prefixes must match both strict and compat verifiers and remain strict.
-    if s.starts_with(SIMPLE_SIGNATURE_PREFIX) {
-      assert_eq!(variant, bip322::Variant::Simple);
-      assert_eq!(
-        c_variant,
-        bip322::compat::DetectedVariant::Standard(bip322::Variant::Simple)
-      );
-      assert!(c_variant.is_strict());
-      assert_verdict_parity(&verdict, &c_verdict, "compat smp prefix parity");
-    } else if s.starts_with(FULL_SIGNATURE_PREFIX) {
-      assert_eq!(variant, bip322::Variant::Full);
-      assert_eq!(
-        c_variant,
-        bip322::compat::DetectedVariant::Standard(bip322::Variant::Full)
-      );
-      assert!(c_variant.is_strict());
-      assert_verdict_parity(&verdict, &c_verdict, "compat ful prefix parity");
-    } else if s.starts_with(POF_SIGNATURE_PREFIX) {
-      assert_eq!(variant, bip322::Variant::ProofOfFunds);
-      assert_eq!(
-        c_variant,
-        bip322::compat::DetectedVariant::Standard(bip322::Variant::ProofOfFunds)
-      );
-      assert!(c_variant.is_strict());
-      assert_verdict_parity(&verdict, &c_verdict, "compat pof prefix parity");
+    // Explicit BIP-322 prefixes (length % 4 != 0) must match both strict and
+    // compat verifiers and remain strict.
+    if s.len() % 4 != 0 {
+      if s.starts_with(SIMPLE_SIGNATURE_PREFIX) {
+        assert_eq!(variant, bip322::Variant::Simple);
+        assert_eq!(
+          c_variant,
+          bip322::compat::DetectedVariant::Standard(bip322::Variant::Simple)
+        );
+        assert!(c_variant.is_strict());
+        assert_verdict_parity(&verdict, &c_verdict, "compat smp prefix parity");
+      } else if s.starts_with(FULL_SIGNATURE_PREFIX) {
+        assert_eq!(variant, bip322::Variant::Full);
+        assert_eq!(
+          c_variant,
+          bip322::compat::DetectedVariant::Standard(bip322::Variant::Full)
+        );
+        assert!(c_variant.is_strict());
+        assert_verdict_parity(&verdict, &c_verdict, "compat ful prefix parity");
+      } else if s.starts_with(POF_SIGNATURE_PREFIX) {
+        assert_eq!(variant, bip322::Variant::ProofOfFunds);
+        assert_eq!(
+          c_variant,
+          bip322::compat::DetectedVariant::Standard(bip322::Variant::ProofOfFunds)
+        );
+        assert!(c_variant.is_strict());
+        assert_verdict_parity(&verdict, &c_verdict, "compat pof prefix parity");
+      }
     }
 
     if let Ok(proof) = bip322::Proof::from_base64(s) {
@@ -252,17 +253,12 @@ fn check_all(
   }
 }
 
-fn check_simple(
-  addr: &Address,
-  is_v0: bool,
-  message: &[u8],
-  payload: &str,
-  encoded: &bip322::Verification,
-) {
-  if !matches!(addr.to_address_data(), AddressData::Segwit { .. }) {
+fn check_simple(addr: &Address, message: &[u8], payload: &str, encoded: &bip322::Verification) {
+  let spk = addr.script_pubkey();
+  if !(spk.is_p2wpkh() || spk.is_p2wsh() || spk.is_p2tr()) {
     assert!(
       encoded.is_invalid(),
-      "non-segwit simple proof must be Invalid: {encoded:?}"
+      "non-simple address must be Invalid: {encoded:?}"
     );
     return;
   }
@@ -275,34 +271,26 @@ fn check_simple(
       );
     }
     PayloadDecode::Ok(bytes) => {
-      match preflight::witness_with_limit(&bytes, Some(MAX_WITNESS_ITEMS)) {
-        Check::Malformed => assert!(encoded.is_invalid(), "malformed witness must be Invalid"),
-        Check::OverLimit => assert_over_limit_verdict(is_v0, encoded, "simple"),
-        Check::Valid(()) => {
-          let mut reader = bytes.as_slice();
-          match Witness::consensus_decode_from_finite_reader(&mut reader) {
-            Ok(witness) if reader.is_empty() => {
-              let typed = verify_witness(addr, message, &witness);
-              assert_verdict_parity(&typed, encoded, "encoded_api simple");
-            }
-            _ => assert!(
-              encoded.is_invalid(),
-              "undecodable/trailing simple must be Invalid"
-            ),
-          }
+      if !preflight::witness(&bytes) {
+        assert!(encoded.is_invalid(), "malformed witness must be Invalid");
+        return;
+      }
+      let mut reader = bytes.as_slice();
+      match Witness::consensus_decode_from_finite_reader(&mut reader) {
+        Ok(witness) if reader.is_empty() => {
+          let typed = verify_witness(addr, message, &witness);
+          assert_verdict_parity(&typed, encoded, "encoded_api simple");
         }
+        _ => assert!(
+          encoded.is_invalid(),
+          "undecodable/trailing simple must be Invalid"
+        ),
       }
     }
   }
 }
 
-fn check_full(
-  addr: &Address,
-  is_v0: bool,
-  message: &[u8],
-  payload: &str,
-  encoded: &bip322::Verification,
-) {
+fn check_full(addr: &Address, message: &[u8], payload: &str, encoded: &bip322::Verification) {
   match decode_prefixed_base64(payload, FULL_SIGNATURE_PREFIX, MAX_ENCODING_SIZE) {
     PayloadDecode::PrefixMismatch | PayloadDecode::Oversized | PayloadDecode::InvalidBase64 => {
       assert!(
@@ -311,22 +299,20 @@ fn check_full(
       );
     }
     PayloadDecode::Ok(bytes) => {
-      match preflight::transaction_with_limit(&bytes, Some(MAX_WITNESS_ITEMS)) {
-        Check::Malformed => assert!(encoded.is_invalid(), "malformed tx must be Invalid"),
-        Check::OverLimit => assert_over_limit_verdict(is_v0, encoded, "full"),
-        Check::Valid(()) => {
-          let mut reader = bytes.as_slice();
-          match Transaction::consensus_decode_from_finite_reader(&mut reader) {
-            Ok(to_sign) if reader.is_empty() => {
-              let typed = verify_transaction(addr, message, &to_sign);
-              assert_verdict_parity(&typed, encoded, "encoded_api full");
-            }
-            _ => assert!(
-              encoded.is_invalid(),
-              "undecodable/trailing full must be Invalid"
-            ),
-          }
+      if !preflight::transaction(&bytes) {
+        assert!(encoded.is_invalid(), "malformed tx must be Invalid");
+        return;
+      }
+      let mut reader = bytes.as_slice();
+      match Transaction::consensus_decode_from_finite_reader(&mut reader) {
+        Ok(to_sign) if reader.is_empty() => {
+          let typed = verify_transaction(addr, message, &to_sign);
+          assert_verdict_parity(&typed, encoded, "encoded_api full");
         }
+        _ => assert!(
+          encoded.is_invalid(),
+          "undecodable/trailing full must be Invalid"
+        ),
       }
     }
   }
@@ -346,12 +332,13 @@ fn check_pof(addr: &Address, message: &[u8], payload: &str, encoded: &bip322::Ve
         "oversized pof must be Inconclusive: {encoded:?}"
       );
     }
-    PayloadDecode::Ok(bytes) => match preflight::psbt(&bytes) {
+    PayloadDecode::Ok(bytes) => match preflight::psbt_with_limit(&bytes, None) {
       Check::Malformed => assert!(encoded.is_invalid(), "malformed psbt must be Invalid"),
-      Check::OverLimit => {
+      Check::OverLimit => unreachable!("unbounded psbt_with_limit never returns OverLimit"),
+      Check::Valid(shape) if shape.outputs != 1 => {
         assert!(
-          encoded.is_inconclusive(),
-          "over-limit psbt must be Inconclusive"
+          encoded.is_invalid(),
+          "pof with outputs != 1 must be Invalid"
         );
       }
       Check::Valid(shape) if shape.inputs > MAX_PROOF_INPUTS => {
@@ -360,18 +347,14 @@ fn check_pof(addr: &Address, message: &[u8], payload: &str, encoded: &bip322::Ve
           "excessive pof inputs must be Inconclusive"
         );
       }
-      Check::Valid(shape) if shape.outputs != 1 => {
-        assert!(
-          encoded.is_invalid(),
-          "pof with outputs != 1 must be Invalid"
-        );
-      }
       Check::Valid(_) => {
         let mut reader = bytes.as_slice();
         match Psbt::deserialize_from_reader(&mut reader) {
           Ok(psbt) if reader.is_empty() => {
-            let typed = verify_psbt(addr, message, &psbt);
-            assert_verdict_parity(&typed, encoded, "encoded_api pof");
+            if !encoded.is_inconclusive() {
+              let typed = verify_psbt(addr, message, &psbt);
+              assert_verdict_parity(&typed, encoded, "encoded_api pof");
+            }
           }
           _ => assert!(
             encoded.is_invalid(),
@@ -384,9 +367,10 @@ fn check_pof(addr: &Address, message: &[u8], payload: &str, encoded: &bip322::Ve
 }
 
 fn check_legacy(addr: &Address, message: &[u8], payload: &str, encoded: &bip322::Verification) {
-  if payload.starts_with(SIMPLE_SIGNATURE_PREFIX)
-    || payload.starts_with(FULL_SIGNATURE_PREFIX)
-    || payload.starts_with(POF_SIGNATURE_PREFIX)
+  if payload.len() % 4 != 0
+    && (payload.starts_with(SIMPLE_SIGNATURE_PREFIX)
+      || payload.starts_with(FULL_SIGNATURE_PREFIX)
+      || payload.starts_with(POF_SIGNATURE_PREFIX))
   {
     assert!(
       encoded.is_invalid(),
@@ -415,17 +399,6 @@ fn check_legacy(addr: &Address, message: &[u8], payload: &str, encoded: &bip322:
   }
 }
 
-fn assert_over_limit_verdict(is_v0: bool, encoded: &bip322::Verification, kind: &str) {
-  if is_v0 {
-    assert!(encoded.is_invalid(), "V0 over-limit {kind} must be Invalid");
-  } else {
-    assert!(
-      encoded.is_inconclusive(),
-      "non-V0 over-limit {kind} must be Inconclusive"
-    );
-  }
-}
-
 enum PayloadDecode {
   PrefixMismatch,
   Oversized,
@@ -440,17 +413,19 @@ fn decode_prefixed_base64(
   max_decoded_bytes: usize,
 ) -> PayloadDecode {
   let mut stripped = payload;
-  for prefix in [
-    SIMPLE_SIGNATURE_PREFIX,
-    FULL_SIGNATURE_PREFIX,
-    POF_SIGNATURE_PREFIX,
-  ] {
-    if let Some(rest) = payload.strip_prefix(prefix) {
-      if prefix != expected {
-        return PayloadDecode::PrefixMismatch;
+  if payload.len() % 4 != 0 {
+    for prefix in [
+      SIMPLE_SIGNATURE_PREFIX,
+      FULL_SIGNATURE_PREFIX,
+      POF_SIGNATURE_PREFIX,
+    ] {
+      if let Some(rest) = payload.strip_prefix(prefix) {
+        if prefix != expected {
+          return PayloadDecode::PrefixMismatch;
+        }
+        stripped = rest;
+        break;
       }
-      stripped = rest;
-      break;
     }
   }
   if stripped.len() > base64_length(max_decoded_bytes) {

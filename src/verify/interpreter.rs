@@ -11,7 +11,6 @@ use miniscript::interpreter::{
 /// It still returns `Invalid` when the interpreter proves a required-rule
 /// failure.
 pub(crate) fn verify_with_interpreter(spend: &Spend) -> Result<InputVerification> {
-  let secp = Secp256k1::verification_only();
   let txin = spend.txin();
 
   // If the interpreter cannot even parse the spend, we cannot verify it.
@@ -28,7 +27,7 @@ pub(crate) fn verify_with_interpreter(spend: &Spend) -> Result<InputVerification
   };
 
   for result in interpreter.iter(
-    &secp,
+    secp_verify(),
     spend.to_sign(),
     spend.input_index(),
     &sighash::Prevouts::All(spend.prevouts()),

@@ -244,11 +244,13 @@ fn encoded_witnesses_reject_more_than_max_witness_items() {
   );
   assert!(matches!(
     verify_full(&v0, "foo", &full),
-    Verification::Invalid(Error::ToSignInvalid)
+    Verification::Invalid(Error::InvalidWitness)
   ));
 
-  // A V1 witness over the item limit may be valid under an upgradeable
-  // rule, so it must remain inconclusive rather than become invalid.
+  // A V1 witness of empty items has no valid control block, so both typed and
+  // encoded verifiers reject it as Invalid (never short-circuiting to
+  // Inconclusive before decoding). Genuine upgradeable V1 witnesses
+  // (OP_SUCCESSx / unknown leaf versions) are tested below.
   let v1 = Address::from_str(TAPROOT_ADDRESS).unwrap().assume_checked();
   let simple = format!(
     "{SIMPLE_SIGNATURE_PREFIX}{}",
@@ -256,7 +258,7 @@ fn encoded_witnesses_reject_more_than_max_witness_items() {
   );
   assert!(matches!(
     verify_simple(&v1, "foo", &simple),
-    Verification::Inconclusive
+    Verification::Invalid(Error::InvalidWitness)
   ));
 
   let mut to_sign = create_to_sign(&create_to_spend(&v1, "foo"), None, LockParams::default())
@@ -271,7 +273,7 @@ fn encoded_witnesses_reject_more_than_max_witness_items() {
   );
   assert!(matches!(
     verify_full(&v1, "foo", &full),
-    Verification::Inconclusive
+    Verification::Invalid(Error::InvalidWitness)
   ));
 }
 
@@ -393,9 +395,14 @@ fn encoded_unknown_v1_witnesses_are_inconclusive() {
     "{SIMPLE_SIGNATURE_PREFIX}{}",
     general_purpose::STANDARD.encode(&witness_bytes)
   );
+  // Per BIP-322, Simple is restricted to P2WPKH, P2WSH, and P2TR.
   assert!(matches!(
     verify_simple(&address, "foo", &simple),
-    Verification::Inconclusive
+    Verification::Invalid(Error::SimpleFormatUnsupported { .. })
+  ));
+  assert!(matches!(
+    verify_witness(&address, "foo", &witness),
+    Verification::Invalid(Error::SimpleFormatUnsupported { .. })
   ));
 
   let mut to_sign = create_to_sign(
@@ -419,7 +426,7 @@ fn encoded_unknown_v1_witnesses_are_inconclusive() {
 }
 
 #[test]
-fn encoded_p2sh_witnesses_over_the_item_limit_are_inconclusive() {
+fn encoded_p2sh_witnesses_over_the_item_limit_are_rejected_when_invalid() {
   let address = Address::from_str(P2SH_MULTISIG_2OF2_ADDRESS)
     .unwrap()
     .assume_checked();
@@ -452,25 +459,33 @@ fn encoded_p2sh_witnesses_over_the_item_limit_are_inconclusive() {
     "{FULL_SIGNATURE_PREFIX}{}",
     general_purpose::STANDARD.encode(&transaction_bytes)
   );
-  // The nested script version is unknown before decoding, so over the local
-  // item limit the safe verdict is inconclusive.
+  // Bare P2SH with empty scriptSig and non-empty witness is rejected by both
+  // typed and encoded verifiers (no preflight shortcut to Inconclusive).
+  assert!(matches!(
+    verify_transaction(&address, "foo", &to_sign),
+    Verification::Invalid(Error::InvalidWitness)
+  ));
   assert!(matches!(
     verify_full(&address, "foo", &full),
-    Verification::Inconclusive
+    Verification::Invalid(Error::InvalidWitness)
   ));
 }
 
 #[test]
-fn encoded_psbt_non_witness_utxo_over_the_item_limit_is_inconclusive() {
+fn encoded_psbt_non_witness_utxo_over_the_witness_budget_is_inconclusive() {
   let (address, mut psbt) =
     pof_with_bare_proof_input(ScriptBuf::new_p2pkh(&bitcoin::PubkeyHash::all_zeros()));
   let prev_tx = psbt.inputs[1].non_witness_utxo.as_mut().unwrap();
-  prev_tx.input[0].witness = witness_with_empty_items(MAX_WITNESS_ITEMS + 1, &[]);
+  prev_tx.input[0].witness = witness_with_empty_items(MAX_PSBT_WITNESS_ITEMS + 1, &[]);
 
   let encoded = format!(
     "{POF_SIGNATURE_PREFIX}{}",
     general_purpose::STANDARD.encode(psbt.serialize())
   );
+  assert!(matches!(
+    verify_psbt(&address, POF_P2TR_MESSAGE, &psbt),
+    Verification::Inconclusive
+  ));
   assert!(matches!(
     verify_pof(&address, POF_P2TR_MESSAGE, &encoded),
     Verification::Inconclusive
@@ -546,9 +561,14 @@ fn future_witness_versions_stay_inconclusive_over_the_item_limit() {
     "{SIMPLE_SIGNATURE_PREFIX}{}",
     general_purpose::STANDARD.encode(&witness_bytes)
   );
+  // Simple only supports P2WPKH, P2WSH, and P2TR.
   assert!(matches!(
     verify_simple(&address, "foo", &simple),
-    Verification::Inconclusive
+    Verification::Invalid(Error::SimpleFormatUnsupported { .. })
+  ));
+  assert!(matches!(
+    verify_witness(&address, "foo", &witness),
+    Verification::Invalid(Error::SimpleFormatUnsupported { .. })
   ));
 
   let mut to_sign = create_to_sign(
@@ -725,10 +745,11 @@ fn sigops_cost_limit_boundary_and_weighting() {
     };
     let mut psbt = Psbt::from_unsigned_tx(unsigned).unwrap();
     psbt.inputs[0].witness_utxo = Some(to_spend.output[0].clone());
+    let secp = Secp256k1::new();
     let challenge_witness = if address.script_pubkey().is_p2tr() {
-      create_message_signature_taproot(&psbt, &private_key, &prevouts, 0, None).unwrap()
+      create_message_signature_taproot(&secp, &psbt, &private_key, &prevouts, 0, None).unwrap()
     } else {
-      create_message_signature_p2wpkh(&psbt, &private_key, &prevouts[0], 0).unwrap()
+      create_message_signature_p2wpkh(&secp, &psbt, &private_key, &prevouts[0], 0).unwrap()
     };
     psbt.inputs[0].final_script_witness = Some(challenge_witness);
 
@@ -838,4 +859,261 @@ fn validate_weight_enforces_exact_block_weight_boundary() {
     bitcoin::Weight::MAX_BLOCK + bitcoin::Weight::from_wu(1)
   );
   assert!(matches!(validate_weight(&over), Err(Error::ToSignInvalid)));
+}
+
+#[test]
+fn pof_sighash_effort_budget_bounds_bare_interpreter_dos_and_allows_p2pkh() {
+  let secp = Secp256k1::new();
+  let key = PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap();
+  let pubkey = key.public_key(&secp);
+
+  // SEC-1: Multi-input Bare script with a chain of CHECKSIG opcodes triggers
+  // the deterministic interpreter sighash budget before script execution,
+  // returning Inconclusive on both typed and encoded verifiers.
+  let mut bare_builder = ScriptBuf::builder();
+  for _ in 0..19 {
+    bare_builder = bare_builder
+      .push_key(&pubkey)
+      .push_opcode(opcodes::all::OP_CHECKSIGVERIFY);
+  }
+  let bare_script = bare_builder
+    .push_key(&pubkey)
+    .push_opcode(opcodes::all::OP_CHECKSIG)
+    .into_script();
+
+  let address = addr(SEGWIT_ADDRESS);
+  let to_spend = create_to_spend(&address, "sec1");
+  let prev_tx = Transaction {
+    version: Version(2),
+    lock_time: LockTime::ZERO,
+    input: vec![TxIn::default()],
+    output: (0..256)
+      .map(|_| TxOut {
+        value: Amount::from_sat(1000),
+        script_pubkey: bare_script.clone(),
+      })
+      .collect(),
+  };
+  let prev_txid = prev_tx.compute_txid();
+  let mut inputs = vec![TxIn {
+    previous_output: OutPoint {
+      txid: to_spend.compute_txid(),
+      vout: 0,
+    },
+    script_sig: ScriptBuf::new(),
+    sequence: Sequence::ZERO,
+    witness: Witness::new(),
+  }];
+  for vout in 0..256u32 {
+    inputs.push(TxIn {
+      previous_output: OutPoint {
+        txid: prev_txid,
+        vout,
+      },
+      script_sig: ScriptBuf::new(),
+      sequence: Sequence::ZERO,
+      witness: Witness::new(),
+    });
+  }
+  let unsigned = Transaction {
+    version: Version(0),
+    lock_time: LockTime::ZERO,
+    input: inputs,
+    output: vec![TxOut {
+      value: Amount::ZERO,
+      script_pubkey: op_return(),
+    }],
+  };
+  let mut psbt = Psbt::from_unsigned_tx(unsigned).unwrap();
+  psbt.inputs[0].witness_utxo = Some(to_spend.output[0].clone());
+  let challenge_witness =
+    create_message_signature_p2wpkh(&secp, &psbt, &key, &to_spend.output[0], 0).unwrap();
+  psbt.inputs[0].final_script_witness = Some(challenge_witness);
+  psbt.inputs[1].non_witness_utxo = Some(prev_tx);
+  for input in psbt.inputs.iter_mut().skip(1) {
+    input.final_script_sig = Some(ScriptBuf::from_bytes(vec![0; 64]));
+  }
+
+  let encoded = Proof::ProofOfFunds(psbt.clone()).to_string();
+  assert!(matches!(
+    verify_psbt(&address, "sec1", &psbt),
+    Verification::Inconclusive
+  ));
+  assert!(matches!(
+    verify_pof(&address, "sec1", &encoded),
+    Verification::Inconclusive
+  ));
+
+  // Control: a 100-input P2PKH template PoF stays well within the legacy
+  // sighash budget and verifies as Valid.
+  let p2pkh_spk = ScriptBuf::new_p2pkh(&pubkey.pubkey_hash());
+  let p2pkh_prev = Transaction {
+    version: Version(2),
+    lock_time: LockTime::ZERO,
+    input: vec![TxIn::default()],
+    output: (0..100)
+      .map(|_| TxOut {
+        value: Amount::from_sat(1000),
+        script_pubkey: p2pkh_spk.clone(),
+      })
+      .collect(),
+  };
+  let p2pkh_txid = p2pkh_prev.compute_txid();
+  let proof_inputs: Vec<ProofInput> = (0..100u32)
+    .map(|vout| ProofInput {
+      outpoint: OutPoint {
+        txid: p2pkh_txid,
+        vout,
+      },
+      prevout: p2pkh_prev.output[vout as usize].clone(),
+      prev_tx: Some(p2pkh_prev.clone()),
+      private_keys: vec![key],
+      witness_script: None,
+    })
+    .collect();
+  let valid_pof = sign_pof(&address, "sec1-ok", &[key], None, &proof_inputs).unwrap();
+  assert!(valid_pof
+    .verify(&address, "sec1-ok")
+    .is_valid_unconstrained());
+}
+
+#[test]
+fn psbt_map_pair_cap_bounds_memory_and_rejects_truncated_psbts() {
+  // SEC-2: build a structurally valid raw PSBT with MAX_PSBT_MAP_PAIRS + 1
+  // tiny unknown global entries (5 bytes each) — rejected as Inconclusive
+  // without calling Psbt::deserialize.
+  let (_, base_psbt) = pof_with_p2wpkh_challenge(&[pof_p2tr_proof_input()]);
+  let unsigned_bytes = bitcoin::consensus::serialize(&base_psbt.unsigned_tx);
+
+  let mut raw = b"psbt\xff".to_vec();
+  // Global unsigned tx (pair #1).
+  raw.push(1);
+  raw.push(0x00);
+  bitcoin::consensus::encode::VarInt(unsigned_bytes.len() as u64)
+    .consensus_encode(&mut raw)
+    .unwrap();
+  raw.extend_from_slice(&unsigned_bytes);
+  // Add MAX_PSBT_MAP_PAIRS tiny unknown pairs so total pairs = MAX_PSBT_MAP_PAIRS + 1.
+  for i in 0..MAX_PSBT_MAP_PAIRS {
+    let id = (i as u16).to_le_bytes();
+    raw.push(3); // key_len
+    raw.push(0x55); // unknown key type
+    raw.extend_from_slice(&id);
+    raw.push(0); // value_len = 0
+  }
+  raw.push(0); // end global map
+  raw.push(0); // input 0 map
+  raw.push(0); // input 1 map
+  raw.push(0); // output 0 map
+
+  let address = addr(SEGWIT_ADDRESS);
+  let encoded = format!(
+    "{POF_SIGNATURE_PREFIX}{}",
+    general_purpose::STANDARD.encode(&raw)
+  );
+  assert!(matches!(
+    verify_pof(&address, POF_P2TR_MESSAGE, &encoded),
+    Verification::Inconclusive
+  ));
+  assert!(matches!(
+    Proof::from_base64(&encoded),
+    Err(Error::ResourceLimit)
+  ));
+
+  // SPEC-1 + SEC-2: truncating the last map separator makes the PSBT
+  // malformed, which must return Invalid rather than Inconclusive.
+  raw.pop();
+  let truncated = format!(
+    "{POF_SIGNATURE_PREFIX}{}",
+    general_purpose::STANDARD.encode(&raw)
+  );
+  assert!(matches!(
+    verify_pof(&address, POF_P2TR_MESSAGE, &truncated),
+    Verification::Invalid(Error::ToSignInvalid)
+  ));
+}
+
+#[test]
+fn spec1_over_limit_witness_never_bypasses_basic_or_structural_validation() {
+  // P2a: P2SH-P2WPKH Full proof with 1006 witness items -> Invalid on typed & encoded.
+  let p2sh_addr = addr(NESTED_SEGWIT_ADDRESS);
+  let p2sh_key = pk(NESTED_SEGWIT_WIF_PRIVATE_KEY);
+  let mut p2sh_tx =
+    Transaction::try_from(sign_full(&p2sh_addr, "p2a", &[p2sh_key], None).unwrap()).unwrap();
+  let mut extra_witness = witness_with_empty_items(MAX_WITNESS_ITEMS + 1, &[]);
+  for item in p2sh_tx.input[0].witness.iter() {
+    extra_witness.push(item);
+  }
+  p2sh_tx.input[0].witness = extra_witness;
+  let p2sh_full = Proof::Full(p2sh_tx.clone()).to_string();
+  assert!(matches!(
+    verify_transaction(&p2sh_addr, "p2a", &p2sh_tx),
+    Verification::Invalid(Error::InvalidWitness)
+  ));
+  assert!(matches!(
+    verify_full(&p2sh_addr, "p2a", &p2sh_full),
+    Verification::Invalid(Error::InvalidWitness)
+  ));
+
+  // P2c: P2TR Full proof with wrong input 0 prevout, non-OP_RETURN output, and
+  // 1100 witness items -> Invalid(ToSignInvalid) on both typed and encoded.
+  let p2tr_addr = addr(TAPROOT_ADDRESS);
+  let bad_p2tr_tx = Transaction {
+    version: Version(0),
+    lock_time: LockTime::ZERO,
+    input: vec![TxIn {
+      previous_output: OutPoint {
+        txid: "abababababababababababababababababababababababababababababababab"
+          .parse()
+          .unwrap(),
+        vout: 0,
+      },
+      script_sig: ScriptBuf::new(),
+      sequence: Sequence::ZERO,
+      witness: witness_with_empty_items(1100, &[]),
+    }],
+    output: vec![TxOut {
+      value: Amount::from_sat(1000),
+      script_pubkey: ScriptBuf::from_bytes(vec![opcodes::all::OP_PUSHNUM_1.to_u8()]),
+    }],
+  };
+  let bad_p2tr_full = Proof::Full(bad_p2tr_tx.clone()).to_string();
+  assert!(matches!(
+    verify_transaction(&p2tr_addr, "p2c", &bad_p2tr_tx),
+    Verification::Invalid(Error::ToSignInvalid)
+  ));
+  assert!(matches!(
+    verify_full(&p2tr_addr, "p2c", &bad_p2tr_full),
+    Verification::Invalid(Error::ToSignInvalid)
+  ));
+
+  // P2d: Truncated PoF PSBT carrying a 1104-item final_script_witness -> Invalid.
+  let (pof_addr, mut pof_psbt) = pof_with_p2wpkh_challenge(&[pof_p2tr_proof_input()]);
+  pof_psbt.inputs[0].final_script_witness = Some(witness_with_empty_items(1104, &[]));
+  let mut pof_bytes = pof_psbt.serialize();
+  pof_bytes.truncate(pof_bytes.len() - 1);
+  let truncated_pof = format!(
+    "{POF_SIGNATURE_PREFIX}{}",
+    general_purpose::STANDARD.encode(&pof_bytes)
+  );
+  assert!(matches!(
+    verify_pof(&pof_addr, POF_P2TR_MESSAGE, &truncated_pof),
+    Verification::Invalid(Error::ToSignInvalid)
+  ));
+
+  // P2e: Decodable PoF PSBT with 2 outputs and 1104-item witness -> Invalid on typed & encoded.
+  pof_psbt
+    .unsigned_tx
+    .output
+    .push(pof_psbt.unsigned_tx.output[0].clone());
+  pof_psbt.outputs.push(pof_psbt.outputs[0].clone());
+  let two_output_pof = Proof::ProofOfFunds(pof_psbt.clone()).to_string();
+  assert!(matches!(
+    verify_psbt(&pof_addr, POF_P2TR_MESSAGE, &pof_psbt),
+    Verification::Invalid(Error::ToSignInvalid)
+  ));
+  assert!(matches!(
+    verify_pof(&pof_addr, POF_P2TR_MESSAGE, &two_output_pof),
+    Verification::Invalid(Error::ToSignInvalid)
+  ));
 }

@@ -24,6 +24,16 @@ pub struct PsbtShape {
   pub outputs: usize,
 }
 
+/// Structural scan summary of a PSBT, produced without allocating.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PsbtScan {
+  pub shape: PsbtShape,
+  pub pairs: usize,
+  pub max_witness_items: usize,
+  pub total_witness_items: usize,
+  pub trailing_bytes: bool,
+}
+
 /// The result of a preflight check.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Check<T> {
@@ -35,12 +45,6 @@ pub enum Check<T> {
   OverLimit,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PreflightError {
-  Malformed,
-  OverLimit,
-}
-
 /// Checks a consensus-encoded witness.
 #[cfg(any(test, feature = "fuzzing"))]
 pub fn witness(bytes: &[u8]) -> bool {
@@ -48,9 +52,15 @@ pub fn witness(bytes: &[u8]) -> bool {
 }
 
 /// Checks a consensus-encoded witness with at most `max_items` items when
-/// `max_items` is set.
+/// `max_items` is set. Structural validation always runs to completion before
+/// reporting [`Check::OverLimit`], so malformed witnesses always return
+/// [`Check::Malformed`].
 pub fn witness_with_limit(bytes: &[u8], max_items: Option<usize>) -> Check<()> {
-  check(Cursor::new(bytes).witness(max_items))
+  match Cursor::new(bytes).witness() {
+    None => Check::Malformed,
+    Some(count) if max_items.is_some_and(|limit| count > limit) => Check::OverLimit,
+    Some(_) => Check::Valid(()),
+  }
 }
 
 /// Checks a consensus-encoded transaction.
@@ -60,9 +70,14 @@ pub fn transaction(bytes: &[u8]) -> bool {
 }
 
 /// Checks a consensus-encoded transaction with at most `max_items` items per
-/// witness when `max_items` is set.
+/// witness when `max_items` is set. Structural validation always runs to
+/// completion before reporting [`Check::OverLimit`].
 pub fn transaction_with_limit(bytes: &[u8], max_items: Option<usize>) -> Check<()> {
-  check(Cursor::new(bytes).transaction(max_items).map(|_| ()))
+  match Cursor::new(bytes).transaction() {
+    None => Check::Malformed,
+    Some(tx) if max_items.is_some_and(|limit| tx.max_witness_items > limit) => Check::OverLimit,
+    Some(_) => Check::Valid(()),
+  }
 }
 
 /// Whether `bytes` is an exact (no trailing bytes) consensus encoding of a
@@ -70,8 +85,8 @@ pub fn transaction_with_limit(bytes: &[u8], max_items: Option<usize>) -> Check<(
 pub(crate) fn is_exact_non_empty_transaction(bytes: &[u8]) -> bool {
   let mut cursor = Cursor::new(bytes);
   matches!(
-    cursor.transaction(None),
-    Ok((inputs, outputs)) if inputs > 0 && outputs > 0 && cursor.remaining() == 0
+    cursor.transaction(),
+    Some(tx) if tx.inputs > 0 && tx.outputs > 0 && cursor.remaining() == 0
   )
 }
 
@@ -79,94 +94,82 @@ pub(crate) fn is_exact_non_empty_transaction(bytes: &[u8]) -> bool {
 /// witness. Never allocates.
 pub(crate) fn is_exact_witness(bytes: &[u8]) -> bool {
   let mut cursor = Cursor::new(bytes);
-  cursor.witness(None).is_ok() && cursor.remaining() == 0
-}
-
-fn check(result: Result<(), PreflightError>) -> Check<()> {
-  match result {
-    Ok(()) => Check::Valid(()),
-    Err(PreflightError::Malformed) => Check::Malformed,
-    Err(PreflightError::OverLimit) => Check::OverLimit,
-  }
+  cursor.witness().is_some() && cursor.remaining() == 0
 }
 
 /// Checks a PSBT and returns the shape of its unsigned transaction. Witness
 /// item counts are bounded to [`MAX_WITNESS_ITEMS`]; `OverLimit` reports a PSBT
-/// whose final witness or previous transaction may be upgradeable but exceeds
-/// the limit.
+/// whose final witness or previous transaction exceeds the limit while remaining
+/// structurally valid.
+#[cfg(any(test, feature = "fuzzing"))]
 pub fn psbt(bytes: &[u8]) -> Check<PsbtShape> {
   psbt_with_limit(bytes, Some(MAX_WITNESS_ITEMS))
 }
 
 /// Checks a PSBT with at most `max_items` items per witness when `max_items`
-/// is set.
+/// is set. Structural validation always runs to completion before reporting
+/// [`Check::OverLimit`].
+#[cfg(any(test, feature = "fuzzing"))]
 pub fn psbt_with_limit(bytes: &[u8], max_items: Option<usize>) -> Check<PsbtShape> {
-  match psbt_inner(bytes, max_items) {
-    Ok(shape) => Check::Valid(shape),
-    Err(PreflightError::Malformed) => Check::Malformed,
-    Err(PreflightError::OverLimit) => Check::OverLimit,
+  match psbt_scan(bytes) {
+    None => Check::Malformed,
+    Some(scan) if max_items.is_some_and(|limit| scan.max_witness_items > limit) => Check::OverLimit,
+    Some(scan) => Check::Valid(scan.shape),
   }
 }
 
-fn psbt_inner(bytes: &[u8], max_items: Option<usize>) -> Result<PsbtShape, PreflightError> {
+/// Scans a PSBT structurally without allocating, returning its shape, total
+/// key-value pair count, witness item statistics, and whether trailing bytes
+/// follow the output maps.
+pub(crate) fn psbt_scan(bytes: &[u8]) -> Option<PsbtScan> {
   let mut cursor = Cursor::new(bytes);
-  if cursor.take(5).ok_or(PreflightError::Malformed)? != b"psbt\xff" {
-    return Err(PreflightError::Malformed);
+  if cursor.take(5)? != b"psbt\xff" {
+    return None;
   }
 
+  let mut pairs: usize = 0;
+  let mut max_witness_items: usize = 0;
+  let mut total_witness_items: usize = 0;
+
   let mut shape = None;
-  loop {
-    let pair = cursor.pair().ok_or(PreflightError::Malformed)?;
-    let Some(pair) = pair else {
-      break;
-    };
+  while let Some(pair) = cursor.pair()? {
+    pairs = pairs.saturating_add(1);
     if pair.key_type == PSBT_GLOBAL_UNSIGNED_TX && pair.key_data.is_empty() {
       // rust-bitcoin rejects a second unsigned transaction.
       if shape.is_some() {
-        return Err(PreflightError::Malformed);
+        return None;
       }
       let mut unsigned_tx = Cursor::new(pair.value);
-      shape = Some(
-        unsigned_tx
-          .unsigned_transaction()
-          .ok_or(PreflightError::Malformed)?,
-      );
+      shape = Some(unsigned_tx.unsigned_transaction()?);
       if unsigned_tx.remaining() != 0 {
-        return Err(PreflightError::Malformed);
+        return None;
       }
     }
   }
-  let shape = shape.ok_or(PreflightError::Malformed)?;
+  let shape = shape?;
 
   for _ in 0..shape.inputs {
-    loop {
-      let pair = cursor.pair().ok_or(PreflightError::Malformed)?;
-      let Some(pair) = pair else {
-        break;
-      };
+    while let Some(pair) = cursor.pair()? {
+      pairs = pairs.saturating_add(1);
       if !pair.key_data.is_empty() {
         continue;
       }
       match pair.key_type {
         PSBT_IN_NON_WITNESS_UTXO => {
           if pair.value.len() > MAX_ENCODING_SIZE {
-            return Err(PreflightError::Malformed);
+            return None;
           }
-          match transaction_with_limit(pair.value, max_items) {
-            Check::Valid(()) => {}
-            Check::Malformed => return Err(PreflightError::Malformed),
-            Check::OverLimit => return Err(PreflightError::OverLimit),
-          }
+          let tx = Cursor::new(pair.value).transaction()?;
+          max_witness_items = max_witness_items.max(tx.max_witness_items);
+          total_witness_items = total_witness_items.saturating_add(tx.total_witness_items);
         }
         PSBT_IN_FINAL_SCRIPTWITNESS => {
           if pair.value.len() > MAX_ENCODING_SIZE {
-            return Err(PreflightError::Malformed);
+            return None;
           }
-          match witness_with_limit(pair.value, max_items) {
-            Check::Valid(()) => {}
-            Check::Malformed => return Err(PreflightError::Malformed),
-            Check::OverLimit => return Err(PreflightError::OverLimit),
-          }
+          let count = Cursor::new(pair.value).witness()?;
+          max_witness_items = max_witness_items.max(count);
+          total_witness_items = total_witness_items.saturating_add(count);
         }
         _ => {}
       }
@@ -174,15 +177,25 @@ fn psbt_inner(bytes: &[u8], max_items: Option<usize>) -> Result<PsbtShape, Prefl
   }
 
   for _ in 0..shape.outputs {
-    loop {
-      let pair = cursor.pair().ok_or(PreflightError::Malformed)?;
-      if pair.is_none() {
-        break;
-      }
+    while cursor.pair()?.is_some() {
+      pairs = pairs.saturating_add(1);
     }
   }
 
-  Ok(shape)
+  Some(PsbtScan {
+    shape,
+    pairs,
+    max_witness_items,
+    total_witness_items,
+    trailing_bytes: cursor.remaining() != 0,
+  })
+}
+
+struct TxScan {
+  inputs: u64,
+  outputs: u64,
+  max_witness_items: usize,
+  total_witness_items: usize,
 }
 
 /// A key-value pair of a PSBT map.
@@ -249,17 +262,14 @@ impl<'a> Cursor<'a> {
       .map(|_| count)
   }
 
-  fn witness(&mut self, max_items: Option<usize>) -> Result<(), PreflightError> {
+  fn witness(&mut self) -> Option<usize> {
     // Every item needs at least its length prefix.
-    let count = self.count(1).ok_or(PreflightError::Malformed)?;
-    if max_items.is_some_and(|max_items| count > max_items as u64) {
-      return Err(PreflightError::OverLimit);
-    }
+    let count = self.count(1)?;
     for _ in 0..count {
-      let length = self.compact_size().ok_or(PreflightError::Malformed)?;
-      self.skip(length).ok_or(PreflightError::Malformed)?;
+      let length = self.compact_size()?;
+      self.skip(length)?;
     }
-    Ok(())
+    usize::try_from(count).ok()
   }
 
   fn inputs(&mut self) -> Option<u64> {
@@ -287,26 +297,35 @@ impl<'a> Cursor<'a> {
   }
 
   /// A transaction, which rust-bitcoin reads in the BIP-144 witness
-  /// serialization when the input count is zero. Returns `(inputs, outputs)`.
-  fn transaction(&mut self, max_items: Option<usize>) -> Result<(u64, u64), PreflightError> {
-    self.skip(4).ok_or(PreflightError::Malformed)?;
-    let first_inputs = self.inputs().ok_or(PreflightError::Malformed)?;
+  /// serialization when the input count is zero.
+  fn transaction(&mut self) -> Option<TxScan> {
+    self.skip(4)?;
+    let first_inputs = self.inputs()?;
+    let mut max_witness_items: usize = 0;
+    let mut total_witness_items: usize = 0;
     let (inputs, outputs) = if first_inputs == 0 {
-      if self.take(1).ok_or(PreflightError::Malformed)? != [1] {
-        return Err(PreflightError::Malformed);
+      if self.take(1)? != [1] {
+        return None;
       }
-      let inputs = self.inputs().ok_or(PreflightError::Malformed)?;
-      let outputs = self.outputs().ok_or(PreflightError::Malformed)?;
+      let inputs = self.inputs()?;
+      let outputs = self.outputs()?;
       for _ in 0..inputs {
-        self.witness(max_items)?;
+        let count = self.witness()?;
+        max_witness_items = max_witness_items.max(count);
+        total_witness_items = total_witness_items.saturating_add(count);
       }
       (inputs, outputs)
     } else {
-      let outputs = self.outputs().ok_or(PreflightError::Malformed)?;
+      let outputs = self.outputs()?;
       (first_inputs, outputs)
     };
-    self.skip(4).ok_or(PreflightError::Malformed)?;
-    Ok((inputs, outputs))
+    self.skip(4)?;
+    Some(TxScan {
+      inputs,
+      outputs,
+      max_witness_items,
+      total_witness_items,
+    })
   }
 
   /// A PSBT's unsigned transaction, which rust-bitcoin reads without the

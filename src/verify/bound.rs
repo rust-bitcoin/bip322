@@ -78,7 +78,7 @@ impl BoundPublicKey {
 
   /// Whether `signature` signs `sighash` under this key.
   pub(crate) fn verifies(&self, sighash: &Message, signature: &ecdsa::Signature) -> bool {
-    Secp256k1::verification_only()
+    secp_verify()
       .verify_ecdsa(sighash, signature, &self.0.inner)
       .is_ok()
   }
@@ -103,7 +103,7 @@ impl BoundXOnlyKey {
 
   /// Verifies that `signature` signs `sighash` under this key.
   pub(crate) fn verify(&self, sighash: &Message, signature: &Signature) -> Result<()> {
-    Secp256k1::verification_only()
+    secp_verify()
       .verify_schnorr(signature, sighash, &self.0)
       .context(error::SignatureInvalid)
   }
@@ -157,7 +157,7 @@ impl<'a> TapLeaf<'a> {
   pub(crate) fn commit(&self, output_key: BoundXOnlyKey) -> Option<CommittedLeaf<'a>> {
     self
       .control
-      .verify_taproot_commitment(&Secp256k1::verification_only(), output_key.0, self.script)
+      .verify_taproot_commitment(secp_verify(), output_key.0, self.script)
       .then_some(CommittedLeaf {
         version: self.control.leaf_version,
         script: self.script,

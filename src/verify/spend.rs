@@ -203,6 +203,49 @@ impl<'a> Spend<'a> {
     }
   }
 
+  /// Estimates uncached sighash work for this input as
+  /// `(legacy_sighashes, interpreter_sighashes)`, used to bound worst-case CPU
+  /// before running script verification.
+  pub(crate) fn sighash_work_estimate(&self) -> (usize, usize) {
+    match &self.kind {
+      SpendKind::P2pkh(_) => (1, 0),
+      SpendKind::P2sh { redeem, .. } => {
+        if redeem.multisig().is_some() {
+          (1, 0)
+        } else {
+          let ops = script_sigops(redeem.script(), true).max(1);
+          (ops, ops)
+        }
+      }
+      SpendKind::Bare => {
+        let ops = script_sigops(&self.prevout().script_pubkey, true).max(1);
+        (ops, ops)
+      }
+      SpendKind::P2wsh(witness_script) => {
+        if witness_script.multisig().is_some() {
+          (0, 0)
+        } else {
+          (0, script_sigops(witness_script.script(), true).max(1))
+        }
+      }
+      SpendKind::P2tr {
+        annex: None,
+        path: TaprootPath::Script(leaf),
+        ..
+      } => {
+        let Some(script) = leaf.claimed_tapscript() else {
+          return (0, 0);
+        };
+        if script.is_empty() || is_single_key_tapscript(script) {
+          (0, 0)
+        } else {
+          (0, tapscript_sigops(script).max(1))
+        }
+      }
+      SpendKind::P2wpkh(_) | SpendKind::P2tr { .. } | SpendKind::UnknownWitness => (0, 0),
+    }
+  }
+
   /// The script this input executes after its scriptPubKey: the committed
   /// redeem or witness script, or the tapscript a script-path witness claims.
   /// The tapscript is not committed to yet, so this may only feed
@@ -360,24 +403,84 @@ fn p2sh_kind<'a>(txin: &'a TxIn, script_pubkey: &Script) -> Result<SpendKind<'a>
   Ok(SpendKind::P2sh { redeem, pushes })
 }
 
-/// Enforces the limits every executed legacy and v0 witness script obeys: at
-/// most `MAX_SCRIPT_SIZE` bytes, minimal pushes, and at most
-/// `MAX_OPS_PER_SCRIPT` non-push opcodes.
+/// Whether a push instruction at `offset` in `script_bytes` uses a minimal
+/// encoding per Bitcoin Core's `CheckMinimalPush` (`SCRIPT_VERIFY_MINIMALDATA`).
+pub(crate) fn is_minimal_push(opcode_byte: u8, data: &[u8]) -> bool {
+  match opcode_byte {
+    0x01 => !matches!(data, [0x81 | 1..=16]),
+    0x4c => data.len() >= 76,
+    0x4d => data.len() > 0xff,
+    0x4e => data.len() > 0xffff,
+    _ => true,
+  }
+}
+
+/// Checks tapscript static syntax: every push must be decodable, and any push
+/// outside `OP_IF`/`OP_NOTIF`...`OP_ENDIF` (i.e. unconditionally executed)
+/// must obey `MINIMALDATA`. Non-minimal pushes inside conditional branches are
+/// allowed here so unexecuted branches remain consensus-valid.
+pub(crate) fn check_tapscript_syntax(script: &Script) -> Result<()> {
+  let bytes = script.as_bytes();
+  let mut if_depth: usize = 0;
+  for instruction in script.instruction_indices() {
+    match instruction {
+      Ok((offset, Instruction::PushBytes(push))) => {
+        if if_depth == 0 && !is_minimal_push(bytes[offset], push.as_bytes()) {
+          return Err(Error::InvalidWitness);
+        }
+      }
+      Ok((_, Instruction::Op(opcode))) => match opcode {
+        opcodes::all::OP_IF | opcodes::all::OP_NOTIF => {
+          if_depth = if_depth.saturating_add(1);
+        }
+        opcodes::all::OP_ENDIF => {
+          if_depth = if_depth.saturating_sub(1);
+        }
+        _ => {}
+      },
+      Err(_) => return Err(Error::InvalidWitness),
+    }
+  }
+  Ok(())
+}
+
+/// Enforces the static consensus limits every executed legacy and v0 witness
+/// script obeys: at most `MAX_SCRIPT_SIZE` bytes, decodable pushes (enforcing
+/// `MINIMALDATA` only on unconditionally executed pushes outside
+/// `OP_IF`/`OP_NOTIF`...`OP_ENDIF`), and at most `MAX_OPS_PER_SCRIPT` non-push
+/// opcodes.
 fn check_script(script: &Script) -> Result<()> {
   if script.len() > MAX_SCRIPT_SIZE {
     return Err(Error::InvalidWitness);
   }
 
+  let bytes = script.as_bytes();
   let mut non_push_opcodes = 0;
-  for instruction in script.instructions_minimal() {
+  let mut if_depth: usize = 0;
+  for instruction in script.instruction_indices() {
     match instruction {
-      Ok(Instruction::Op(opcode)) if opcode.to_u8() > opcodes::all::OP_PUSHNUM_16.to_u8() => {
-        non_push_opcodes += 1;
-        if non_push_opcodes > MAX_OPS_PER_SCRIPT {
+      Ok((offset, Instruction::PushBytes(push))) => {
+        if if_depth == 0 && !is_minimal_push(bytes[offset], push.as_bytes()) {
           return Err(Error::InvalidWitness);
         }
       }
-      Ok(_) => {}
+      Ok((_, Instruction::Op(opcode))) => {
+        match opcode {
+          opcodes::all::OP_IF | opcodes::all::OP_NOTIF => {
+            if_depth = if_depth.saturating_add(1);
+          }
+          opcodes::all::OP_ENDIF => {
+            if_depth = if_depth.saturating_sub(1);
+          }
+          _ => {}
+        }
+        if opcode.to_u8() > opcodes::all::OP_PUSHNUM_16.to_u8() {
+          non_push_opcodes += 1;
+          if non_push_opcodes > MAX_OPS_PER_SCRIPT {
+            return Err(Error::InvalidWitness);
+          }
+        }
+      }
       Err(_) => return Err(Error::InvalidWitness),
     }
   }
@@ -450,6 +553,41 @@ fn script_sigops(script: &Script, accurate: bool) -> usize {
     }
   }
   count
+}
+
+/// Counts signature-checking opcodes in a tapscript (`OP_CHECKSIG`,
+/// `OP_CHECKSIGVERIFY`, `OP_CHECKSIGADD`).
+fn tapscript_sigops(script: &Script) -> usize {
+  let mut count: usize = 0;
+  for instruction in script.instructions() {
+    match instruction {
+      Ok(Instruction::Op(
+        opcodes::all::OP_CHECKSIG | opcodes::all::OP_CHECKSIGVERIFY | opcodes::all::OP_CHECKSIGADD,
+      )) => {
+        count = count.saturating_add(1);
+      }
+      Ok(_) => {}
+      Err(_) => break,
+    }
+  }
+  count
+}
+
+/// Fast structural check for the `<key> OP_CHECKSIG` tapscript template.
+fn is_single_key_tapscript(script: &Script) -> bool {
+  let mut instructions = script.instructions_minimal();
+  matches!(
+    (
+      instructions.next(),
+      instructions.next(),
+      instructions.next()
+    ),
+    (
+      Some(Ok(Instruction::PushBytes(_))),
+      Some(Ok(Instruction::Op(opcodes::all::OP_CHECKSIG))),
+      None,
+    )
+  )
 }
 
 /// Whether a script contains OP_CODESEPARATOR as an opcode (occurrences

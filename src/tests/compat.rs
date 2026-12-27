@@ -345,12 +345,13 @@ fn compat_verify_handles_all_four_families_and_edge_cases() {
     Verification::Invalid(Error::SignatureDecode { .. })
   ));
 
-  // Large unprefixed witness (> 768 bytes) on P2SH is rejected without materializing.
+  // Large unprefixed witness (> 768 bytes) on P2SH falls through to Standard(Simple)
+  // with SimpleFormatUnsupported rather than reporting P2shSimple.
   let huge_p2sh_witness = Witness::from_slice(&[vec![0xaa; 1000], vec![0xbb; 33]]);
   let huge_b64 =
     general_purpose::STANDARD.encode(bitcoin::consensus::serialize(&huge_p2sh_witness));
   let (detected, verdict) = compat::verify(&xverse_p2sh, "hello", &huge_b64);
-  assert_eq!(detected, DetectedVariant::P2shSimple);
+  assert_eq!(detected, DetectedVariant::Standard(Variant::Simple));
   assert!(matches!(
     verdict,
     Verification::Invalid(Error::SimpleFormatUnsupported { .. })
@@ -465,16 +466,18 @@ fn compat_bip137_and_p2sh_edge_cases() {
     ));
   }
 
-  // compat::verify_p2sh_simple_bytes: non-2-item witness -> SimpleFormatUnsupported,
-  // malformed witness bytes -> InvalidWitness.
+  // compat::try_verify_p2sh_simple_bytes: non-2-item witness and malformed
+  // witness bytes return None so compat::verify reports Standard(Simple) with
+  // SimpleFormatUnsupported rather than P2shSimple.
   let one_item_bytes = bitcoin::consensus::serialize(&Witness::from_slice(&[b"only-one"]));
+  assert!(compat::try_verify_p2sh_simple_bytes(&xverse_p2sh, b"hello", &one_item_bytes).is_none());
+  assert!(compat::try_verify_p2sh_simple_bytes(&xverse_p2sh, b"hello", &[0x02, 0x10]).is_none());
+  let one_item_b64 = general_purpose::STANDARD.encode(&one_item_bytes);
+  let (detected, verdict) = compat::verify(&xverse_p2sh, "hello", &one_item_b64);
+  assert_eq!(detected, DetectedVariant::Standard(Variant::Simple));
   assert!(matches!(
-    compat::verify_p2sh_simple_bytes(&xverse_p2sh, "hello", &one_item_bytes),
+    verdict,
     Verification::Invalid(Error::SimpleFormatUnsupported { .. })
-  ));
-  assert!(matches!(
-    compat::verify_p2sh_simple_bytes(&xverse_p2sh, "hello", &[0x02, 0x10]),
-    Verification::Invalid(Error::InvalidWitness)
   ));
 
   // compat::verify_p2sh_simple: non-P2SH rejects before Base64/prefix decoding, while

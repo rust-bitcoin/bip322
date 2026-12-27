@@ -222,9 +222,11 @@ pub(crate) fn pof_with_bare_proof_input(script_pubkey: ScriptBuf) -> (Address, P
     },
   )
   .unwrap();
+  let secp = Secp256k1::new();
   let challenge = psbt.inputs[0].witness_utxo.clone().unwrap();
   psbt.inputs[0].final_script_witness = Some(
     create_message_signature_p2wpkh(
+      &secp,
       &psbt,
       &PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap(),
       &challenge,

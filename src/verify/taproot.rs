@@ -83,12 +83,7 @@ pub(crate) fn verify_p2tr(
   {
     return Err(Error::InvalidWitness);
   }
-  if tapscript
-    .instructions_minimal()
-    .any(|instruction| instruction.is_err())
-  {
-    return Err(Error::InvalidWitness);
-  }
+  check_tapscript_syntax(tapscript)?;
 
   if tapscript.is_empty() {
     // BIP342: an empty tapscript leaves the initial stack, which must then

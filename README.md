@@ -68,20 +68,27 @@ let parsed: Proof = signature.parse()?;
 assert!(parsed.verify(&address, message).is_valid());
 ```
 
+- `Verifier::new()` builds a configurable auto-detecting verifier for services:
+  disable Proof of Funds before Base64 decoding (`.allow_proof_of_funds(false)`),
+  selectively opt into wallet compatibility quirks (`.allow_compat(true)`,
+  `.allow_p2sh_simple(true)`, `.allow_bip137_segwit(true)`), and reject future
+  timelocks (`.require_unconstrained(true)`).
 - `verify(&address, message, signature)` auto-detects `smp`/`ful`/`pof`
   prefixes and unprefixed legacy, full, proof-of-funds, or simple payloads and
   returns `(Variant, Verification)`. Use `verify_detailed` to get a
-  `VerifyReport` that also includes resolved `claimed_utxos` for valid Proof of
-  Funds signatures without re-decoding the PSBT.
+  `VerifyReport` (with `.is_valid()`, `.is_valid_unconstrained()`,
+  `.into_result()`, `.into_unconstrained_result()`, and resolved `claimed_utxos`
+  for valid Proof of Funds without re-decoding the PSBT).
 - `verify_simple`, `verify_full`, `verify_pof`, `verify_pof_with_utxos`, and
   `verify_legacy` verify a specific signature variant directly from a string.
 - `verify_witness`, `verify_transaction`, `verify_psbt`,
   `verify_psbt_with_utxos`, and `verify_legacy_signature` verify already-decoded
   `bitcoin` types directly.
 - All verifiers return `Verification` (`Valid { time, age }`, `Inconclusive`, or
-  `Invalid(Error)`). Use `.is_valid()` to fail closed, or `.into_result()?` to
-  convert to `Result<LockParams, VerifyError>`, which keeps `Inconclusive`
-  distinct from `Invalid`.
+  `Invalid(Error)`). Because `Full` and `ProofOfFunds` proofs can carry future
+  timelocks, use `.is_valid_unconstrained()` or `.into_unconstrained_result()?`
+  (or `Verifier::require_unconstrained(true)`) whenever timelocks are not
+  accepted, or inspect `LockParams` from `.into_result()?`.
 
 ## PSBT Signing Roles (BIP-174)
 
@@ -147,15 +154,17 @@ CLIs, block explorers) can intentionally skip the network check with
 
 Encoded simple and full proofs are limited to 4 MB decoded, which is
 consensus-derived. Encoded proof-of-funds packets are limited to
-`MAX_POF_DECODED_SIZE` (16 MiB); larger packets are reported as
-`Verification::Inconclusive`. Witnesses over the local item limit are `Invalid`
-for v0 addresses and `Inconclusive` for v1 and later, where upgradeable rules
-may apply.
+`MAX_POF_DECODED_SIZE` (16 MiB), `MAX_PROOF_INPUTS` (1024) total inputs, and
+bounded PSBT map pair counts, total witness items, and uncached sighash work;
+structurally valid packets exceeding these local resource budgets are reported
+as `Verification::Inconclusive` (while malformed encodings and structural
+violations such as `outputs != 1` are always reported as `Verification::Invalid`).
 
 `Proof::from_base64` parses without an address context and returns
-`Err(Error::ResourceLimit)` for payloads that exceed local resource limits;
-use `verify` / `verify_simple` / `verify_full` / `verify_pof` when you need
-address-specific `Inconclusive` verdicts for over-limit witnesses.
+`Err(Error::ResourceLimit)` for proof-of-funds payloads that exceed local
+resource limits; use `Verifier` or `verify` / `verify_pof` when you need
+`Verification::Inconclusive` verdicts or want to reject Proof of Funds before
+decoding.
 
 ## Test Vectors
 

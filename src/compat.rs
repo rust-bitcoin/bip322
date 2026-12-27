@@ -163,7 +163,7 @@ pub fn upgrade_p2sh_simple_witness_to_full(
   match verify::verify_transaction_with_to_spend(&to_spend, &to_sign) {
     Verification::Valid { .. } => Ok(Proof::Full(to_sign)),
     Verification::Invalid(error) => Err(error),
-    // A Version(2) P2SH-P2WPKH spend is always decided by the dedicated P2WPKH
+    // A Version(0) P2SH-P2WPKH spend is always decided by the dedicated P2WPKH
     // verifier and never returns Inconclusive.
     Verification::Inconclusive => Err(Error::ToSignInvalid),
   }
@@ -275,12 +275,19 @@ pub fn verify_bip137_bytes(
 ///   for `27..=34`, [`DetectedVariant::Bip137P2shP2wpkh`] for `35..=38`, or
 ///   [`DetectedVariant::Bip137P2wpkh`] for `39..=42`; exact non-empty
 ///   `Transaction` -> [`DetectedVariant::Standard`]`(`[`Variant::Full`]`)`;
-///   everything else -> Simple (or [`DetectedVariant::P2shSimple`] on P2SH).
+///   everything else -> [`DetectedVariant::Standard`]`(`[`Variant::Simple`]`)`
+///   (except bounded 2-item witnesses on P2SH addresses, which report
+///   [`DetectedVariant::P2shSimple`]).
 ///
 /// Returns `(detected_variant, verdict)`. Use
 /// [`DetectedVariant::is_strict`] to distinguish spec-compliant proofs from
 /// wallet quirks, and [`verify_detailed`] to also inspect [`ClaimedUtxo`]s
 /// from a valid Proof of Funds without re-decoding the PSBT.
+///
+/// **Proof of funds & timelock caveats:** `ProofOfFunds` `Valid` verdicts do
+/// not verify UTXOs on-chain, and `Full`/`ProofOfFunds` proofs may carry future
+/// timelocks. Use [`crate::Verifier`] to disallow `ProofOfFunds` pre-decode,
+/// pick individual compat flags, or require unconstrained timelocks.
 ///
 /// For standard-only verification, use [`crate::verify`].
 pub fn verify(
@@ -288,7 +295,9 @@ pub fn verify(
   message: impl AsRef<[u8]>,
   signature: &str,
 ) -> (DetectedVariant, Verification) {
-  let report = verify::verify_auto(address, message, signature, true, false);
+  let report = Verifier::new()
+    .allow_compat(true)
+    .verify_inner(address, message, signature, false);
   (report.variant, report.verification)
 }
 
@@ -305,28 +314,29 @@ pub fn verify_detailed(
   message: impl AsRef<[u8]>,
   signature: &str,
 ) -> VerifyReport<DetectedVariant> {
-  verify::verify_auto(address, message, signature, true, true)
+  Verifier::new()
+    .allow_compat(true)
+    .verify_inner(address, message, signature, true)
 }
 
-/// Bounded P2SH witness check used by [`verify`] on unprefixed P2SH inputs:
-/// avoids materializing large witnesses since only a 2-item P2SH-P2WPKH
-/// witness (~107–150 bytes) can ever verify here.
-pub(crate) fn verify_p2sh_simple_bytes(
+/// Bounded 2-item P2SH witness verifier used by [`Verifier`] on unprefixed
+/// P2SH inputs: returns `Some(verdict)` only when `bytes` decodes to a bounded
+/// 2-item witness (`DetectedVariant::P2shSimple`), and `None` otherwise so
+/// non-2-item / oversized / malformed payloads report as
+/// `DetectedVariant::Standard(Variant::Simple)` with `SimpleFormatUnsupported`.
+pub(crate) fn try_verify_p2sh_simple_bytes(
   address: &Address,
-  message: impl AsRef<[u8]>,
+  message: &[u8],
   bytes: &[u8],
-) -> Verification {
+) -> Option<Verification> {
   if bytes.len() > MAX_P2SH_SIMPLE_DECODED_SIZE {
-    return Verification::Invalid(Error::SimpleFormatUnsupported {
-      address: address.to_string(),
-    });
+    return None;
   }
   match verify::decode::witness_from_bytes(bytes) {
-    Ok(witness) if witness.len() == 2 => verify_p2sh_simple_witness(address, message, &witness),
-    Ok(_) => Verification::Invalid(Error::SimpleFormatUnsupported {
-      address: address.to_string(),
-    }),
-    Err(error) => Verification::Invalid(error),
+    Ok(witness) if witness.len() == 2 => {
+      Some(verify_p2sh_simple_witness(address, message, &witness))
+    }
+    _ => None,
   }
 }
 
@@ -372,7 +382,7 @@ fn verify_bip137_checked(address: &Address, message: &[u8], signature: &[u8]) ->
 
   let msg_hash = signed_msg_hash_bytes(message);
   let msg = Message::from_digest(msg_hash.to_byte_array());
-  let pubkey_inner = Secp256k1::verification_only()
+  let pubkey_inner = secp_verify()
     .recover_ecdsa(&msg, &recoverable)
     .map_err(|err| Error::LegacyRecover { source: err.into() })?;
 

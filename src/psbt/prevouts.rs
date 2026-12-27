@@ -51,6 +51,9 @@ impl<'a> PrevoutResolver<'a> {
       let Some(tx) = &input.non_witness_utxo else {
         continue;
       };
+      if tx.total_size() > MAX_ENCODING_SIZE {
+        return Err(Error::ToSignInvalid);
+      }
       let outpoint = psbt
         .unsigned_tx
         .input

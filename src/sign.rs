@@ -183,8 +183,10 @@ fn sign_full_tx(
   let to_spend = create_to_spend(address, &message);
   let mut to_sign = create_to_sign(&to_spend, None, options.locks)?;
 
+  let secp = Secp256k1::new();
   let prevout = to_spend.output[0].clone();
   sign_input(
+    &secp,
     &mut to_sign,
     &[prevout],
     private_keys,
@@ -252,7 +254,9 @@ pub fn sign_pof_with_options(
     .chain(inputs.iter().map(|input| input.prevout.clone()))
     .collect();
 
+  let secp = Secp256k1::new();
   sign_input(
+    &secp,
     &mut to_sign,
     &prevouts,
     private_keys,
@@ -262,6 +266,7 @@ pub fn sign_pof_with_options(
 
   for (proof_index, input) in inputs.iter().enumerate() {
     sign_input(
+      &secp,
       &mut to_sign,
       &prevouts,
       &input.private_keys,

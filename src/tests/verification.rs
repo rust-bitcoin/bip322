@@ -515,7 +515,9 @@ fn unknown_transaction_version_is_inconclusive_only_after_required_rules() {
   let to_spend = create_to_spend(&address, "foo");
   let mut psbt = create_to_sign(&to_spend, None, LockParams::default()).unwrap();
   psbt.unsigned_tx.version = Version(3);
+  let secp = Secp256k1::new();
   let witness = create_message_signature_p2wpkh(
+    &secp,
     &psbt,
     &PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap(),
     &to_spend.output[0],
@@ -1232,4 +1234,58 @@ fn parse_multisig_enforces_instruction_count_and_threshold() {
     parse_multisig(&threshold_too_high),
     Err(Error::InvalidWitness)
   ));
+}
+
+#[test]
+fn non_minimal_push_in_unexecuted_branch_is_not_rejected_invalid() {
+  // SPEC-2: MINIMALDATA applies only to executed pushes. Non-minimal pushes
+  // inside an unexecuted OP_IF branch (P4a P2WSH, P4b P2SH, P4c Tapscript)
+  // are consensus-valid and must return Inconclusive rather than Invalid.
+  let unexecuted_non_minimal =
+    ScriptBuf::from_bytes(vec![0x00, 0x63, 0x4c, 0x01, 0x05, 0x67, 0x51, 0x68]);
+
+  // P4a: P2WSH
+  let p2wsh_addr = Address::p2wsh(&unexecuted_non_minimal, bitcoin::Network::Bitcoin);
+  let p2wsh_witness = Witness::from_slice(&[unexecuted_non_minimal.as_bytes()]);
+  assert!(
+    verify_witness(&p2wsh_addr, "spec2", &p2wsh_witness).is_inconclusive(),
+    "P2WSH unexecuted non-minimal push must be Inconclusive"
+  );
+  let p2wsh_simple = Proof::Simple(p2wsh_witness).to_string();
+  assert!(verify_simple(&p2wsh_addr, "spec2", &p2wsh_simple).is_inconclusive());
+
+  // P4b: P2SH
+  let p2sh_addr = Address::p2sh(&unexecuted_non_minimal, bitcoin::Network::Bitcoin).unwrap();
+  let p2sh_to_sign = create_to_sign_tx(
+    &create_to_spend(&p2sh_addr, "spec2"),
+    push_only_script(&unexecuted_non_minimal),
+    Witness::new(),
+    LockParams::default(),
+  )
+  .unwrap();
+  assert!(
+    verify_transaction(&p2sh_addr, "spec2", &p2sh_to_sign).is_inconclusive(),
+    "P2SH unexecuted non-minimal push must be Inconclusive"
+  );
+
+  // P4c: Tapscript `OP_0 OP_IF PUSHDATA1(1, 0x05) OP_ENDIF <xonly_key> OP_CHECKSIG`
+  let secp = Secp256k1::new();
+  let key = pk(WIF_PRIVATE_KEY);
+  let keypair = Keypair::from_secret_key(&secp, &key.inner);
+  let (xonly, _) = XOnlyPublicKey::from_keypair(&keypair);
+  let mut tap_bytes = vec![0x00, 0x63, 0x4c, 0x01, 0x05, 0x68, 0x20];
+  tap_bytes.extend_from_slice(&xonly.serialize());
+  tap_bytes.push(opcodes::all::OP_CHECKSIG.to_u8());
+  let tapscript = ScriptBuf::from_bytes(tap_bytes);
+  let (p2tr_addr, mut tx, signature, control_block) =
+    p2tr_script_path_spend(&tapscript, &key, TapSighashType::Default);
+  tx.input[0].witness = Witness::from_slice(&[
+    signature.to_vec(),
+    tapscript.as_bytes().to_vec(),
+    control_block,
+  ]);
+  assert!(
+    verify_transaction(&p2tr_addr, "foo", &tx).is_inconclusive(),
+    "Tapscript unexecuted non-minimal push must be Inconclusive"
+  );
 }
