@@ -40,18 +40,19 @@ fn main() {
     .expect("proof must be Valid (not merely Inconclusive)");
 
   // 3. Or configure an explicit Verifier policy (e.g. for an authentication server:
-  //    accept wallet compat quirks, reject Proof of Funds before decoding, and
-  //    reject future timelocks).
+  //    accept wallet compat quirks, reject Proof of Funds before decoding, skip
+  //    the miniscript fallback interpreter, and reject future timelocks).
   let report = bip322::Verifier::new()
     .allow_compat(true)
     .allow_proof_of_funds(false)
+    .allow_interpreter(false)
     .require_unconstrained(true)
     .verify(&address, message, &signature);
   assert_eq!(report.variant, DetectedVariant::Standard(Variant::Legacy));
   assert!(report.variant.is_strict());
   assert!(report.is_valid_unconstrained());
   report
-    .into_unconstrained_result()
+    .into_result()
     .expect("proof must be Valid and unconstrained");
 
   // 4. `compat::verify` accepts all standard + compat formats (including PoF and

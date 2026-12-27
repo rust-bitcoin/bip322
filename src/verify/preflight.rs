@@ -118,6 +118,13 @@ pub fn psbt_with_limit(bytes: &[u8], max_items: Option<usize>) -> Check<PsbtShap
   }
 }
 
+/// Returns `(pairs, trailing_bytes)` for a structurally valid PSBT, or `None`
+/// if malformed.
+#[cfg(feature = "fuzzing")]
+pub fn psbt_pair_count(bytes: &[u8]) -> Option<(usize, bool)> {
+  psbt_scan(bytes).map(|scan| (scan.pairs, scan.trailing_bytes))
+}
+
 /// Scans a PSBT structurally without allocating, returning its shape, total
 /// key-value pair count, witness item statistics, and whether trailing bytes
 /// follow the output maps.
@@ -159,7 +166,11 @@ pub(crate) fn psbt_scan(bytes: &[u8]) -> Option<PsbtScan> {
           if pair.value.len() > MAX_ENCODING_SIZE {
             return None;
           }
-          let tx = Cursor::new(pair.value).transaction()?;
+          let mut value = Cursor::new(pair.value);
+          let tx = value.transaction()?;
+          if value.remaining() != 0 {
+            return None;
+          }
           max_witness_items = max_witness_items.max(tx.max_witness_items);
           total_witness_items = total_witness_items.saturating_add(tx.total_witness_items);
         }
@@ -167,7 +178,11 @@ pub(crate) fn psbt_scan(bytes: &[u8]) -> Option<PsbtScan> {
           if pair.value.len() > MAX_ENCODING_SIZE {
             return None;
           }
-          let count = Cursor::new(pair.value).witness()?;
+          let mut value = Cursor::new(pair.value);
+          let count = value.witness()?;
+          if value.remaining() != 0 {
+            return None;
+          }
           max_witness_items = max_witness_items.max(count);
           total_witness_items = total_witness_items.saturating_add(count);
         }

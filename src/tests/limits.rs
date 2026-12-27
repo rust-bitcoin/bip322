@@ -1020,6 +1020,19 @@ fn psbt_map_pair_cap_bounds_memory_and_rejects_truncated_psbts() {
     Err(Error::ResourceLimit)
   ));
 
+  // Over-pair PSBT with trailing bytes must return Invalid(TrailingBytes),
+  // never Inconclusive.
+  let mut with_trailing = raw.clone();
+  with_trailing.push(0x00);
+  let trailing_encoded = format!(
+    "{POF_SIGNATURE_PREFIX}{}",
+    general_purpose::STANDARD.encode(&with_trailing)
+  );
+  assert!(matches!(
+    verify_pof(&address, POF_P2TR_MESSAGE, &trailing_encoded),
+    Verification::Invalid(Error::TrailingBytes)
+  ));
+
   // SPEC-1 + SEC-2: truncating the last map separator makes the PSBT
   // malformed, which must return Invalid rather than Inconclusive.
   raw.pop();
@@ -1031,6 +1044,259 @@ fn psbt_map_pair_cap_bounds_memory_and_rejects_truncated_psbts() {
     verify_pof(&address, POF_P2TR_MESSAGE, &truncated),
     Verification::Invalid(Error::ToSignInvalid)
   ));
+
+  // Exact MAX_PSBT_MAP_PAIRS boundary is still decoded and verified (here
+  // failing UTXO resolution as Invalid rather than returning Inconclusive).
+  let mut exact_raw = b"psbt\xff".to_vec();
+  exact_raw.push(1);
+  exact_raw.push(0x00);
+  bitcoin::consensus::encode::VarInt(unsigned_bytes.len() as u64)
+    .consensus_encode(&mut exact_raw)
+    .unwrap();
+  exact_raw.extend_from_slice(&unsigned_bytes);
+  for i in 0..(MAX_PSBT_MAP_PAIRS - 1) {
+    let id = (i as u16).to_le_bytes();
+    exact_raw.push(3);
+    exact_raw.push(0x55);
+    exact_raw.extend_from_slice(&id);
+    exact_raw.push(0);
+  }
+  exact_raw.push(0);
+  exact_raw.push(0);
+  exact_raw.push(0);
+  exact_raw.push(0);
+  let exact_encoded = format!(
+    "{POF_SIGNATURE_PREFIX}{}",
+    general_purpose::STANDARD.encode(&exact_raw)
+  );
+  assert!(matches!(
+    verify_pof(&address, POF_P2TR_MESSAGE, &exact_encoded),
+    Verification::Invalid(Error::ToSignInvalid)
+  ));
+}
+
+#[test]
+fn psbt_preflight_rejects_trailing_bytes_inside_input_values_and_single_input_over_limit() {
+  let address = addr(SEGWIT_ADDRESS);
+  let (_, base_psbt) = pof_with_p2wpkh_challenge(&[pof_p2tr_proof_input()]);
+  let unsigned_bytes = bitcoin::consensus::serialize(&base_psbt.unsigned_tx);
+  let valid_witness_bytes = bitcoin::consensus::serialize(&Witness::from_slice(&[b"x"]));
+  let valid_tx_bytes = bitcoin::consensus::serialize(&Transaction {
+    version: Version(2),
+    lock_time: LockTime::ZERO,
+    input: vec![TxIn::default()],
+    output: vec![TxOut {
+      value: Amount::ZERO,
+      script_pubkey: ScriptBuf::new(),
+    }],
+  });
+
+  // Trailing byte inside PSBT_IN_FINAL_SCRIPTWITNESS or PSBT_IN_NON_WITNESS_UTXO
+  // must return Invalid(ToSignInvalid) even when the PSBT also exceeds
+  // MAX_PSBT_MAP_PAIRS.
+  for (key_type, mut value_bytes) in [(0x08u8, valid_witness_bytes), (0x00u8, valid_tx_bytes)] {
+    value_bytes.push(0xff); // trailing garbage inside input map value
+    let mut raw = b"psbt\xff".to_vec();
+    raw.push(1);
+    raw.push(0x00);
+    bitcoin::consensus::encode::VarInt(unsigned_bytes.len() as u64)
+      .consensus_encode(&mut raw)
+      .unwrap();
+    raw.extend_from_slice(&unsigned_bytes);
+    for i in 0..MAX_PSBT_MAP_PAIRS {
+      let id = (i as u16).to_le_bytes();
+      raw.push(3);
+      raw.push(0x55);
+      raw.extend_from_slice(&id);
+      raw.push(0);
+    }
+    raw.push(0); // end global
+    raw.push(1);
+    raw.push(key_type);
+    bitcoin::consensus::encode::VarInt(value_bytes.len() as u64)
+      .consensus_encode(&mut raw)
+      .unwrap();
+    raw.extend_from_slice(&value_bytes);
+    raw.push(0); // end input 0
+    raw.push(0); // end input 1
+    raw.push(0); // end output 0
+
+    let encoded = format!(
+      "{POF_SIGNATURE_PREFIX}{}",
+      general_purpose::STANDARD.encode(&raw)
+    );
+    assert!(matches!(
+      verify_pof(&address, POF_P2TR_MESSAGE, &encoded),
+      Verification::Invalid(Error::ToSignInvalid)
+    ));
+  }
+
+  // A 1-input PoF PSBT exceeding MAX_PSBT_WITNESS_ITEMS must be rejected as
+  // Invalid(ToSignInvalid) on both typed and encoded paths (inputs < 2 precedes
+  // local resource limits).
+  let mut single_in = create_bip322_psbt(&address, "one-in", None).unwrap();
+  single_in.inputs[0].final_script_witness =
+    Some(witness_with_empty_items(MAX_PSBT_WITNESS_ITEMS + 1, &[]));
+  let single_in_encoded = Proof::ProofOfFunds(single_in.clone()).to_string();
+  assert!(matches!(
+    verify_psbt(&address, "one-in", &single_in),
+    Verification::Invalid(Error::ToSignInvalid)
+  ));
+  assert!(matches!(
+    verify_pof(&address, "one-in", &single_in_encoded),
+    Verification::Invalid(Error::ToSignInvalid)
+  ));
+}
+
+#[test]
+fn pof_interpreter_sighash_budget_also_bounds_non_template_p2wsh() {
+  let secp = Secp256k1::new();
+  let key = PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap();
+  let pubkey = key.public_key(&secp);
+  let address = addr(SEGWIT_ADDRESS);
+
+  // Non-template P2WSH script with 100 CHECKSIG opcodes repeated across 256
+  // inputs: base_size >= 10_500 B -> 256 * 100 * 10_500 > MAX_INTERPRETER_SIGHASH_BYTES.
+  let mut ws_builder = ScriptBuf::builder();
+  for _ in 0..99 {
+    ws_builder = ws_builder
+      .push_key(&pubkey)
+      .push_opcode(opcodes::all::OP_CHECKSIGVERIFY);
+  }
+  let witness_script = ws_builder
+    .push_key(&pubkey)
+    .push_opcode(opcodes::all::OP_CHECKSIG)
+    .into_script();
+  let p2wsh_spk = ScriptBuf::new_p2wsh(&witness_script.wscript_hash());
+
+  let to_spend = create_to_spend(&address, "sec1-p2wsh");
+  let mut inputs = vec![TxIn {
+    previous_output: OutPoint {
+      txid: to_spend.compute_txid(),
+      vout: 0,
+    },
+    script_sig: ScriptBuf::new(),
+    sequence: Sequence::ZERO,
+    witness: Witness::new(),
+  }];
+  let dummy_txid: bitcoin::Txid =
+    "3333333333333333333333333333333333333333333333333333333333333333"
+      .parse()
+      .unwrap();
+  for vout in 0..256u32 {
+    inputs.push(TxIn {
+      previous_output: OutPoint {
+        txid: dummy_txid,
+        vout,
+      },
+      script_sig: ScriptBuf::new(),
+      sequence: Sequence::ZERO,
+      witness: Witness::new(),
+    });
+  }
+  let unsigned = Transaction {
+    version: Version(0),
+    lock_time: LockTime::ZERO,
+    input: inputs,
+    output: vec![TxOut {
+      value: Amount::ZERO,
+      script_pubkey: op_return(),
+    }],
+  };
+  let mut psbt = Psbt::from_unsigned_tx(unsigned).unwrap();
+  psbt.inputs[0].witness_utxo = Some(to_spend.output[0].clone());
+  let challenge_witness =
+    create_message_signature_p2wpkh(&secp, &psbt, &key, &to_spend.output[0], 0).unwrap();
+  psbt.inputs[0].final_script_witness = Some(challenge_witness);
+  for input in psbt.inputs.iter_mut().skip(1) {
+    input.witness_utxo = Some(TxOut {
+      value: Amount::from_sat(1000),
+      script_pubkey: p2wsh_spk.clone(),
+    });
+    input.final_script_witness = Some(Witness::from_slice(&[witness_script.as_bytes()]));
+  }
+
+  let encoded = Proof::ProofOfFunds(psbt.clone()).to_string();
+  assert!(matches!(
+    verify_psbt(&address, "sec1-p2wsh", &psbt),
+    Verification::Inconclusive
+  ));
+  assert!(matches!(
+    verify_pof(&address, "sec1-p2wsh", &encoded),
+    Verification::Inconclusive
+  ));
+}
+
+#[test]
+fn tapscript_interpreter_is_bounded_by_sigop_count_and_script_size() {
+  let secp = Secp256k1::new();
+  let key = pk(WIF_PRIVATE_KEY);
+  let keypair = Keypair::from_secret_key(&secp, &key.inner);
+  let (xonly, _) = XOnlyPublicKey::from_keypair(&keypair);
+
+  // 1-input P2TR multi_a tapscript exceeding MAX_INTERPRETER_SIGOPS (65
+  // sigops, tiny 60-byte base_size) returns Inconclusive without verifying
+  // signatures — even when supplied with invalid/empty signatures that
+  // miniscript would otherwise reject as Invalid.
+  let mut multi_a = ScriptBuf::builder()
+    .push_x_only_key(&xonly)
+    .push_opcode(opcodes::all::OP_CHECKSIG);
+  for _ in 1..=MAX_INTERPRETER_SIGOPS {
+    multi_a = multi_a
+      .push_x_only_key(&xonly)
+      .push_opcode(opcodes::all::OP_CHECKSIGADD);
+  }
+  let multi_a_script = multi_a
+    .push_int((MAX_INTERPRETER_SIGOPS + 1) as i64)
+    .push_opcode(opcodes::all::OP_NUMEQUAL)
+    .into_script();
+  let (multi_addr, mut multi_tx, _, multi_cb) =
+    p2tr_script_path_spend(&multi_a_script, &key, TapSighashType::Default);
+  let mut multi_witness = Witness::new();
+  for _ in 0..=MAX_INTERPRETER_SIGOPS {
+    multi_witness.push(vec![0u8; 64]); // bogus sigs would fail if interpreter ran
+  }
+  multi_witness.push(multi_a_script.as_bytes());
+  multi_witness.push(&multi_cb);
+  multi_tx.input[0].witness = multi_witness.clone();
+
+  assert!(verify_witness(&multi_addr, "foo", &multi_witness).is_inconclusive());
+  assert!(verify_simple(
+    &multi_addr,
+    "foo",
+    &Proof::Simple(multi_witness).to_string()
+  )
+  .is_inconclusive());
+  assert!(verify_transaction(&multi_addr, "foo", &multi_tx).is_inconclusive());
+  assert!(verify_full(&multi_addr, "foo", &Proof::Full(multi_tx).to_string()).is_inconclusive());
+
+  // Large tapscript (> MAX_INTERPRETER_SCRIPT_SIZE = 10_000 bytes) with a
+  // single bad signature skips Interpreter::from_txdata and returns
+  // Inconclusive on both non-annex and annexed paths.
+  let mut huge_bytes = vec![opcodes::all::OP_NOP.to_u8(); MAX_INTERPRETER_SCRIPT_SIZE];
+  huge_bytes.push(opcodes::all::OP_PUSHBYTES_32.to_u8());
+  huge_bytes.extend_from_slice(&xonly.serialize());
+  huge_bytes.push(opcodes::all::OP_CHECKSIG.to_u8());
+  let huge_script = ScriptBuf::from_bytes(huge_bytes);
+  assert!(huge_script.len() > MAX_INTERPRETER_SCRIPT_SIZE);
+
+  let (huge_addr, mut huge_tx, _, huge_cb) =
+    p2tr_script_path_spend(&huge_script, &key, TapSighashType::Default);
+  let mut huge_witness = Witness::from_slice(&[
+    vec![0u8; 64], // invalid sig would fail if interpreter ran
+    huge_script.as_bytes().to_vec(),
+    huge_cb.clone(),
+  ]);
+  huge_tx.input[0].witness = huge_witness.clone();
+  assert!(verify_witness(&huge_addr, "foo", &huge_witness).is_inconclusive());
+  assert!(verify_transaction(&huge_addr, "foo", &huge_tx).is_inconclusive());
+
+  // With annex present (routes through verify_taproot_annex_required_rules):
+  // also skips Interpreter::from_txdata and returns Inconclusive.
+  huge_witness.push([0x50u8]);
+  huge_tx.input[0].witness = huge_witness.clone();
+  assert!(verify_witness(&huge_addr, "foo", &huge_witness).is_inconclusive());
+  assert!(verify_transaction(&huge_addr, "foo", &huge_tx).is_inconclusive());
 }
 
 #[test]

@@ -1593,15 +1593,13 @@ fn verifier_policy_rejects_pof_pre_decode_enforces_timelocks_and_selective_compa
     .verify(&nested, "hi", &bip137_35_b64)
     .is_invalid());
 
-  // Disallowing Simple / Full / Legacy individually.
-  let simple_str = sign_simple(&segwit, "m", &[key], None).unwrap().to_string();
-  let full_str = sign_full(&segwit, "m", &[key], None).unwrap().to_string();
-  let legacy_addr = addr(LEGACY_ADDRESS);
-  let legacy_str = sign_legacy(&legacy_addr, "m", &key).unwrap().to_string();
+  // Compat flags are gated by their parent variant family (`allow_simple` /
+  // `allow_legacy`).
   assert!(matches!(
     Verifier::new()
       .allow_simple(false)
-      .verify(&segwit, "m", &simple_str)
+      .allow_p2sh_simple(true)
+      .verify(&nested, "hi", &p2sh_simple_b64)
       .error(),
     Some(Error::VariantNotAllowed {
       variant: Variant::Simple
@@ -1609,13 +1607,45 @@ fn verifier_policy_rejects_pof_pre_decode_enforces_timelocks_and_selective_compa
   ));
   assert!(matches!(
     Verifier::new()
-      .allow_full(false)
-      .verify(&segwit, "m", &full_str)
+      .allow_legacy(false)
+      .allow_bip137_segwit(true)
+      .verify(&nested, "hi", &bip137_35_b64)
       .error(),
     Some(Error::VariantNotAllowed {
-      variant: Variant::Full
+      variant: Variant::Legacy
     })
   ));
+
+  // Disallowing Simple / Full / Legacy individually (both prefixed and unprefixed).
+  let simple_proof = sign_simple(&segwit, "m", &[key], None).unwrap();
+  let full_proof = sign_full(&segwit, "m", &[key], None).unwrap();
+  let legacy_addr = addr(LEGACY_ADDRESS);
+  let legacy_str = sign_legacy(&legacy_addr, "m", &key).unwrap().to_string();
+  for sig in [
+    simple_proof.to_string(),
+    simple_proof.to_unprefixed_base64(),
+  ] {
+    assert!(matches!(
+      Verifier::new()
+        .allow_simple(false)
+        .verify(&segwit, "m", &sig)
+        .error(),
+      Some(Error::VariantNotAllowed {
+        variant: Variant::Simple
+      })
+    ));
+  }
+  for sig in [full_proof.to_string(), full_proof.to_unprefixed_base64()] {
+    assert!(matches!(
+      Verifier::new()
+        .allow_full(false)
+        .verify(&segwit, "m", &sig)
+        .error(),
+      Some(Error::VariantNotAllowed {
+        variant: Variant::Full
+      })
+    ));
+  }
   assert!(matches!(
     Verifier::new()
       .allow_legacy(false)
@@ -1641,4 +1671,98 @@ fn verifier_policy_rejects_pof_pre_decode_enforces_timelocks_and_selective_compa
     .verify(&segwit, "m", &w166_b64);
   assert_eq!(report.variant, DetectedVariant::Standard(Variant::Simple));
   assert!(matches!(report.error(), Some(Error::InvalidWitness)));
+}
+
+#[test]
+fn verifier_allow_interpreter_false_skips_miniscript_while_keeping_templates() {
+  let secp = Secp256k1::new();
+  let key = pk(WIF_PRIVATE_KEY);
+  let pubkey = key.public_key(&secp);
+
+  // Non-template P2WSH `<pk> OP_CHECKSIG` with an invalid signature:
+  // default Verifier runs miniscript::Interpreter and returns Invalid,
+  // while allow_interpreter(false) skips miniscript and returns Inconclusive
+  // across prefixed & unprefixed Simple and Full proofs.
+  let pk_script = ScriptBuf::builder()
+    .push_key(&pubkey)
+    .push_opcode(opcodes::all::OP_CHECKSIG)
+    .into_script();
+  let p2wsh_addr = Address::p2wsh(&pk_script, bitcoin::Network::Bitcoin);
+  let bad_sig = [0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01, 0x01];
+  let bad_witness = Witness::from_slice(&[bad_sig.as_slice(), pk_script.as_bytes()]);
+  let bad_simple = Proof::Simple(bad_witness.clone());
+  let bad_full = Proof::Full(
+    create_to_sign_tx(
+      &create_to_spend(&p2wsh_addr, "no-interp"),
+      ScriptBuf::new(),
+      bad_witness,
+      LockParams::default(),
+    )
+    .unwrap(),
+  );
+
+  let with_interp = Verifier::new();
+  let no_interp = Verifier::new().allow_interpreter(false);
+
+  for sig in [
+    bad_simple.to_string(),
+    bad_simple.to_unprefixed_base64(),
+    bad_full.to_string(),
+    bad_full.to_unprefixed_base64(),
+  ] {
+    assert!(with_interp
+      .verify(&p2wsh_addr, "no-interp", &sig)
+      .is_invalid());
+    assert!(no_interp
+      .verify(&p2wsh_addr, "no-interp", &sig)
+      .is_inconclusive());
+  }
+
+  // Annexed non-template tapscript with SIGHASH_NONE: default verifier catches
+  // the bad sighash via verify_taproot_annex_required_rules -> Invalid, while
+  // allow_interpreter(false) skips miniscript -> Inconclusive.
+  let keypair = Keypair::from_secret_key(&secp, &key.inner);
+  let (xonly, _) = XOnlyPublicKey::from_keypair(&keypair);
+  let tapscript = ScriptBuf::builder()
+    .push_x_only_key(&xonly)
+    .push_opcode(opcodes::all::OP_CHECKSIGVERIFY)
+    .push_opcode(opcodes::all::OP_PUSHNUM_1)
+    .into_script();
+  let (p2tr_addr, mut tx, sig, cb) = p2tr_script_path_spend(&tapscript, &key, TapSighashType::None);
+  tx.input[0].witness =
+    Witness::from_slice(&[sig.to_vec(), tapscript.as_bytes().to_vec(), cb, vec![0x50]]);
+  let annexed_full = Proof::Full(tx).to_string();
+  assert!(with_interp
+    .verify(&p2tr_addr, "foo", &annexed_full)
+    .is_invalid());
+  assert!(no_interp
+    .verify(&p2tr_addr, "foo", &annexed_full)
+    .is_inconclusive());
+
+  // Standard templates still verify normally when allow_interpreter(false).
+  let segwit = addr(SEGWIT_ADDRESS);
+  let valid_simple = sign_simple(&segwit, "ok", &[key], None)
+    .unwrap()
+    .to_string();
+  assert!(no_interp
+    .verify(&segwit, "ok", &valid_simple)
+    .is_valid_unconstrained());
+  assert!(no_interp
+    .verify(&segwit, "wrong", &valid_simple)
+    .is_invalid());
+
+  // Static checks (e.g. OP_CODESEPARATOR) still reject as Invalid even when
+  // allow_interpreter(false).
+  let codesep_script = ScriptBuf::builder()
+    .push_opcode(opcodes::all::OP_CODESEPARATOR)
+    .push_opcode(opcodes::all::OP_PUSHNUM_1)
+    .into_script();
+  let codesep_addr = Address::p2wsh(&codesep_script, bitcoin::Network::Bitcoin);
+  let codesep_simple = Proof::Simple(Witness::from_slice(&[codesep_script.as_bytes()])).to_string();
+  assert!(matches!(
+    no_interp
+      .verify(&codesep_addr, "m", &codesep_simple)
+      .error(),
+    Some(Error::CodeSeparator)
+  ));
 }

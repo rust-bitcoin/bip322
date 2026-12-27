@@ -47,6 +47,7 @@ pub(crate) fn verify_p2tr(
   annex: Option<&[u8]>,
   path: &TaprootPath,
   sighash_cache: &mut SighashCache<&Transaction>,
+  allow_interpreter: bool,
 ) -> Result<Option<InputVerification>> {
   // The annex is reserved for upgrades, so a spend using it is at best
   // inconclusive.
@@ -114,7 +115,9 @@ pub(crate) fn verify_p2tr(
       Ok(Some(satisfied))
     }
     None if annex.is_some() => {
-      verify_taproot_annex_required_rules(spend)?;
+      if allow_interpreter {
+        verify_taproot_annex_required_rules(spend)?;
+      }
       Ok(Some(InputVerification::Inconclusive))
     }
     None => Ok(None),

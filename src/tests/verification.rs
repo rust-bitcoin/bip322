@@ -1288,4 +1288,26 @@ fn non_minimal_push_in_unexecuted_branch_is_not_rejected_invalid() {
     verify_transaction(&p2tr_addr, "foo", &tx).is_inconclusive(),
     "Tapscript unexecuted non-minimal push must be Inconclusive"
   );
+
+  // Executed non-minimal push AFTER a closed OP_IF ... OP_ENDIF block returns
+  // if_depth to 0 and must be rejected as Invalid(InvalidWitness).
+  let post_endif_non_minimal =
+    ScriptBuf::from_bytes(vec![0x00, 0x63, 0x51, 0x68, 0x4c, 0x01, 0x05]);
+  let post_addr = Address::p2wsh(&post_endif_non_minimal, bitcoin::Network::Bitcoin);
+  let post_witness = Witness::from_slice(&[post_endif_non_minimal.as_bytes()]);
+  assert!(matches!(
+    verify_witness(&post_addr, "spec2", &post_witness),
+    Verification::Invalid(Error::InvalidWitness)
+  ));
+
+  // OP_PUSHBYTES_1 0x00 (`0x01 0x00`) is minimal under Bitcoin consensus
+  // (unlike OP_0 which pushes empty bytes) and must NOT be rejected as
+  // non-minimal.
+  let push_zero_byte = ScriptBuf::from_bytes(vec![0x01, 0x00, 0x75, 0x51]); // <0x00> OP_DROP OP_1
+  let pz_addr = Address::p2wsh(&push_zero_byte, bitcoin::Network::Bitcoin);
+  let pz_witness = Witness::from_slice(&[push_zero_byte.as_bytes()]);
+  assert!(
+    verify_witness(&pz_addr, "spec2", &pz_witness).is_inconclusive(),
+    "OP_PUSHBYTES_1 0x00 is minimal and must not be rejected as Invalid"
+  );
 }

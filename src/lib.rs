@@ -59,10 +59,10 @@ pub(crate) fn secp_verify() -> &'static Secp256k1<secp256k1::VerifyOnly> {
 #[doc(hidden)]
 pub mod preflight {
   pub use crate::{
-    limits::{MAX_ENCODING_SIZE, MAX_WITNESS_ITEMS},
+    limits::{MAX_ENCODING_SIZE, MAX_PSBT_MAP_PAIRS, MAX_WITNESS_ITEMS},
     verify::preflight::{
-      psbt, psbt_with_limit, transaction, transaction_with_limit, witness, witness_with_limit,
-      Check, PsbtShape,
+      psbt, psbt_pair_count, psbt_with_limit, transaction, transaction_with_limit, witness,
+      witness_with_limit, Check, PsbtShape,
     },
   };
 }

@@ -236,7 +236,7 @@ impl<'a> Spend<'a> {
         let Some(script) = leaf.claimed_tapscript() else {
           return (0, 0);
         };
-        if script.is_empty() || is_single_key_tapscript(script) {
+        if script.is_empty() || single_key_tapscript_push(script).is_some() {
           (0, 0)
         } else {
           (0, tapscript_sigops(script).max(1))
@@ -244,6 +244,14 @@ impl<'a> Spend<'a> {
       }
       SpendKind::P2wpkh(_) | SpendKind::P2tr { .. } | SpendKind::UnknownWitness => (0, 0),
     }
+  }
+
+  /// Byte length of the script the miniscript interpreter would parse for this
+  /// input (the redeem/witness/tapscript when present, otherwise `scriptPubKey`).
+  pub(crate) fn interpreter_script_len(&self) -> usize {
+    self
+      .inner_script()
+      .map_or_else(|| self.prevout().script_pubkey.len(), Script::len)
   }
 
   /// The script this input executes after its scriptPubKey: the committed
@@ -405,7 +413,7 @@ fn p2sh_kind<'a>(txin: &'a TxIn, script_pubkey: &Script) -> Result<SpendKind<'a>
 
 /// Whether a push instruction at `offset` in `script_bytes` uses a minimal
 /// encoding per Bitcoin Core's `CheckMinimalPush` (`SCRIPT_VERIFY_MINIMALDATA`).
-pub(crate) fn is_minimal_push(opcode_byte: u8, data: &[u8]) -> bool {
+fn is_minimal_push(opcode_byte: u8, data: &[u8]) -> bool {
   match opcode_byte {
     0x01 => !matches!(data, [0x81 | 1..=16]),
     0x4c => data.len() >= 76,
@@ -415,45 +423,12 @@ pub(crate) fn is_minimal_push(opcode_byte: u8, data: &[u8]) -> bool {
   }
 }
 
-/// Checks tapscript static syntax: every push must be decodable, and any push
-/// outside `OP_IF`/`OP_NOTIF`...`OP_ENDIF` (i.e. unconditionally executed)
-/// must obey `MINIMALDATA`. Non-minimal pushes inside conditional branches are
-/// allowed here so unexecuted branches remain consensus-valid.
-pub(crate) fn check_tapscript_syntax(script: &Script) -> Result<()> {
-  let bytes = script.as_bytes();
-  let mut if_depth: usize = 0;
-  for instruction in script.instruction_indices() {
-    match instruction {
-      Ok((offset, Instruction::PushBytes(push))) => {
-        if if_depth == 0 && !is_minimal_push(bytes[offset], push.as_bytes()) {
-          return Err(Error::InvalidWitness);
-        }
-      }
-      Ok((_, Instruction::Op(opcode))) => match opcode {
-        opcodes::all::OP_IF | opcodes::all::OP_NOTIF => {
-          if_depth = if_depth.saturating_add(1);
-        }
-        opcodes::all::OP_ENDIF => {
-          if_depth = if_depth.saturating_sub(1);
-        }
-        _ => {}
-      },
-      Err(_) => return Err(Error::InvalidWitness),
-    }
-  }
-  Ok(())
-}
-
-/// Enforces the static consensus limits every executed legacy and v0 witness
-/// script obeys: at most `MAX_SCRIPT_SIZE` bytes, decodable pushes (enforcing
-/// `MINIMALDATA` only on unconditionally executed pushes outside
-/// `OP_IF`/`OP_NOTIF`...`OP_ENDIF`), and at most `MAX_OPS_PER_SCRIPT` non-push
-/// opcodes.
-fn check_script(script: &Script) -> Result<()> {
-  if script.len() > MAX_SCRIPT_SIZE {
-    return Err(Error::InvalidWitness);
-  }
-
+/// Checks static script syntax: every push must be decodable, any push outside
+/// `OP_IF`/`OP_NOTIF`...`OP_ENDIF` (i.e. unconditionally executed) must obey
+/// `MINIMALDATA`, and when `max_ops` is `Some(limit)`, at most `limit`
+/// non-push opcodes may appear. Non-minimal pushes inside conditional branches
+/// are allowed here so unexecuted branches remain consensus-valid.
+fn check_script_instructions(script: &Script, max_ops: Option<usize>) -> Result<()> {
   let bytes = script.as_bytes();
   let mut non_push_opcodes = 0;
   let mut if_depth: usize = 0;
@@ -474,18 +449,38 @@ fn check_script(script: &Script) -> Result<()> {
           }
           _ => {}
         }
-        if opcode.to_u8() > opcodes::all::OP_PUSHNUM_16.to_u8() {
-          non_push_opcodes += 1;
-          if non_push_opcodes > MAX_OPS_PER_SCRIPT {
-            return Err(Error::InvalidWitness);
+        if let Some(limit) = max_ops {
+          if opcode.to_u8() > opcodes::all::OP_PUSHNUM_16.to_u8() {
+            non_push_opcodes += 1;
+            if non_push_opcodes > limit {
+              return Err(Error::InvalidWitness);
+            }
           }
         }
       }
       Err(_) => return Err(Error::InvalidWitness),
     }
   }
-
   Ok(())
+}
+
+/// Checks tapscript static syntax (decodable pushes and unconditional
+/// `MINIMALDATA`, with no size or opcode count cap per BIP-342).
+pub(crate) fn check_tapscript_syntax(script: &Script) -> Result<()> {
+  check_script_instructions(script, None)
+}
+
+/// Enforces the static consensus limits every executed legacy and v0 witness
+/// script obeys: at most `MAX_SCRIPT_SIZE` bytes, decodable pushes (enforcing
+/// `MINIMALDATA` only on unconditionally executed pushes outside
+/// `OP_IF`/`OP_NOTIF`...`OP_ENDIF`), and at most `MAX_OPS_PER_SCRIPT` non-push
+/// opcodes.
+fn check_script(script: &Script) -> Result<()> {
+  if script.len() > MAX_SCRIPT_SIZE {
+    return Err(Error::InvalidWitness);
+  }
+
+  check_script_instructions(script, Some(MAX_OPS_PER_SCRIPT))
 }
 
 /// Enforces the v0 witness stack limits: at most `MAX_STACK_SIZE` items of
@@ -573,21 +568,22 @@ fn tapscript_sigops(script: &Script) -> usize {
   count
 }
 
-/// Fast structural check for the `<key> OP_CHECKSIG` tapscript template.
-fn is_single_key_tapscript(script: &Script) -> bool {
+/// Extracts the pushed key bytes of a minimal `<key> OP_CHECKSIG` tapscript
+/// template, if `script` matches that exact two-instruction shape.
+pub(super) fn single_key_tapscript_push(script: &Script) -> Option<&PushBytes> {
   let mut instructions = script.instructions_minimal();
-  matches!(
+  match (
+    instructions.next(),
+    instructions.next(),
+    instructions.next(),
+  ) {
     (
-      instructions.next(),
-      instructions.next(),
-      instructions.next()
-    ),
-    (
-      Some(Ok(Instruction::PushBytes(_))),
+      Some(Ok(Instruction::PushBytes(key))),
       Some(Ok(Instruction::Op(opcodes::all::OP_CHECKSIG))),
       None,
-    )
-  )
+    ) => Some(key),
+    _ => None,
+  }
 }
 
 /// Whether a script contains OP_CODESEPARATOR as an opcode (occurrences

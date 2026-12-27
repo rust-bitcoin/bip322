@@ -45,7 +45,7 @@ pub(crate) const MAX_POF_ENCODED_SIZE: usize = base64_length(MAX_POF_DECODED_SIZ
 /// decoded proof-of-funds PSBT. Bounds heap amplification from millions of
 /// tiny unused PSBT map entries; larger PSBTs are reported as
 /// [`Verification::Inconclusive`].
-pub(crate) const MAX_PSBT_MAP_PAIRS: usize = 16_384;
+pub const MAX_PSBT_MAP_PAIRS: usize = 16_384;
 
 /// Maximum total witness stack items summed across all `final_script_witness`
 /// and `non_witness_utxo` fields in a proof-of-funds PSBT. Bounds memory when
@@ -63,6 +63,19 @@ pub(crate) const MAX_LEGACY_SIGHASH_BYTES: usize = 256 * 1024 * 1024;
 /// interpreter fallback, which never returns `Valid` and hashes uncached per
 /// signature check.
 pub(crate) const MAX_INTERPRETER_SIGHASH_BYTES: usize = 32 * 1024 * 1024;
+
+/// Maximum script size (in bytes) passed to the miniscript interpreter
+/// fallback. Legacy and v0 scripts are already consensus-capped at
+/// [`MAX_SCRIPT_SIZE`]; this prevents multi-megabyte BIP-342 tapscripts from
+/// building large miniscript ASTs only to return [`Verification::Inconclusive`].
+pub(crate) const MAX_INTERPRETER_SCRIPT_SIZE: usize = MAX_SCRIPT_SIZE;
+
+/// Maximum total signature-checking operations allowed across all inputs
+/// evaluated by the miniscript interpreter fallback, independent of
+/// transaction `base_size`. Prevents single-input tapscripts (small
+/// `base_size`) from triggering hundreds or thousands of Schnorr verifications
+/// only to return [`Verification::Inconclusive`].
+pub(crate) const MAX_INTERPRETER_SIGOPS: usize = 64;
 
 /// Maximum length of the Base64 text encoding of a BIP-137 signature, which is
 /// always 65 bytes.

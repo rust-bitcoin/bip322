@@ -189,19 +189,7 @@ impl<'a> CommittedLeaf<'a> {
       return None;
     }
 
-    let mut instructions = self.script.instructions_minimal();
-    let (
-      Some(Ok(Instruction::PushBytes(key))),
-      Some(Ok(Instruction::Op(opcodes::all::OP_CHECKSIG))),
-      None,
-    ) = (
-      instructions.next(),
-      instructions.next(),
-      instructions.next(),
-    )
-    else {
-      return None;
-    };
+    let key = single_key_tapscript_push(self.script)?;
 
     Some(match key.len() {
       len if len > MAX_SCRIPT_ELEMENT_SIZE => TapscriptKey::Oversized,

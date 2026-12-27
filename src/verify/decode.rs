@@ -70,7 +70,7 @@ pub(crate) fn decode_psbt_bytes(bytes: &[u8]) -> Result<Option<Psbt>> {
   if scan.trailing_bytes {
     return Err(Error::TrailingBytes);
   }
-  if scan.shape.outputs != 1 {
+  if scan.shape.inputs < 2 || scan.shape.outputs != 1 {
     return Err(Error::ToSignInvalid);
   }
 

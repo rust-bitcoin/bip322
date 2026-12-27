@@ -11,6 +11,10 @@ use miniscript::interpreter::{
 /// It still returns `Invalid` when the interpreter proves a required-rule
 /// failure.
 pub(crate) fn verify_with_interpreter(spend: &Spend) -> Result<InputVerification> {
+  if spend.interpreter_script_len() > MAX_INTERPRETER_SCRIPT_SIZE {
+    return Ok(InputVerification::Inconclusive);
+  }
+
   let txin = spend.txin();
 
   // If the interpreter cannot even parse the spend, we cannot verify it.
@@ -152,6 +156,10 @@ fn check_required_signature(key_sig: KeySigPair, spend: &Spend) -> Result<()> {
 /// for script parsing; the verdict stays `Inconclusive` because the annex is an
 /// upgradeable rule.
 pub(crate) fn verify_taproot_annex_required_rules(spend: &Spend) -> Result<()> {
+  if spend.interpreter_script_len() > MAX_INTERPRETER_SCRIPT_SIZE {
+    return Ok(());
+  }
+
   let txin = spend.txin();
 
   let mut witness = Witness::new();
