@@ -1322,4 +1322,23 @@ fn pof_rejects_non_empty_0x09_keydata_and_oversized_non_witness_utxo() {
     Proof::ProofOfFunds(typed_oversized).claimed_utxos(),
     Err(Error::ToSignInvalid)
   ));
+
+  // detect_bip322_psbt also enforces MAX_ENCODING_SIZE on input 0's non_witness_utxo:
+  // exact MAX_ENCODING_SIZE is detected, while MAX_ENCODING_SIZE + 1 is rejected.
+  let make_detect_psbt = |target_to_spend_size: usize| -> Psbt {
+    let base = create_to_spend_from_script(&ScriptBuf::new(), "detect-size");
+    let spk_len = target_to_spend_size - base.total_size() - 4;
+    let to_spend =
+      create_to_spend_from_script(&ScriptBuf::from_bytes(vec![0x51; spk_len]), "detect-size");
+    assert_eq!(to_spend.total_size(), target_to_spend_size);
+    let mut psbt = create_to_sign(&to_spend, None, LockParams::default()).unwrap();
+    psbt
+      .unknown
+      .insert(signed_message_key(), b"detect-size".to_vec());
+    psbt.inputs[0].witness_utxo = None;
+    psbt.inputs[0].non_witness_utxo = Some(to_spend);
+    psbt
+  };
+  assert!(detect_bip322_psbt(&make_detect_psbt(MAX_ENCODING_SIZE)).is_some());
+  assert!(detect_bip322_psbt(&make_detect_psbt(MAX_ENCODING_SIZE + 1)).is_none());
 }

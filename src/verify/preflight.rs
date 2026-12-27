@@ -35,6 +35,7 @@ pub(crate) struct PsbtScan {
 }
 
 /// The result of a preflight check.
+#[cfg(any(test, feature = "fuzzing"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Check<T> {
   /// The value is structurally valid.
@@ -46,15 +47,15 @@ pub enum Check<T> {
 }
 
 /// Checks a consensus-encoded witness.
-#[cfg(any(test, feature = "fuzzing"))]
 pub fn witness(bytes: &[u8]) -> bool {
-  matches!(witness_with_limit(bytes, None), Check::Valid(()))
+  Cursor::new(bytes).witness().is_some()
 }
 
 /// Checks a consensus-encoded witness with at most `max_items` items when
 /// `max_items` is set. Structural validation always runs to completion before
 /// reporting [`Check::OverLimit`], so malformed witnesses always return
 /// [`Check::Malformed`].
+#[cfg(any(test, feature = "fuzzing"))]
 pub fn witness_with_limit(bytes: &[u8], max_items: Option<usize>) -> Check<()> {
   match Cursor::new(bytes).witness() {
     None => Check::Malformed,
@@ -64,14 +65,14 @@ pub fn witness_with_limit(bytes: &[u8], max_items: Option<usize>) -> Check<()> {
 }
 
 /// Checks a consensus-encoded transaction.
-#[cfg(any(test, feature = "fuzzing"))]
 pub fn transaction(bytes: &[u8]) -> bool {
-  matches!(transaction_with_limit(bytes, None), Check::Valid(()))
+  Cursor::new(bytes).transaction().is_some()
 }
 
 /// Checks a consensus-encoded transaction with at most `max_items` items per
 /// witness when `max_items` is set. Structural validation always runs to
 /// completion before reporting [`Check::OverLimit`].
+#[cfg(any(test, feature = "fuzzing"))]
 pub fn transaction_with_limit(bytes: &[u8], max_items: Option<usize>) -> Check<()> {
   match Cursor::new(bytes).transaction() {
     None => Check::Malformed,
@@ -156,6 +157,8 @@ pub(crate) fn psbt_scan(bytes: &[u8]) -> Option<PsbtScan> {
   let shape = shape?;
 
   for _ in 0..shape.inputs {
+    let mut seen_non_witness = false;
+    let mut seen_final_witness = false;
     while let Some(pair) = cursor.pair()? {
       pairs = pairs.saturating_add(1);
       if !pair.key_data.is_empty() {
@@ -163,9 +166,10 @@ pub(crate) fn psbt_scan(bytes: &[u8]) -> Option<PsbtScan> {
       }
       match pair.key_type {
         PSBT_IN_NON_WITNESS_UTXO => {
-          if pair.value.len() > MAX_ENCODING_SIZE {
+          if seen_non_witness || pair.value.len() > MAX_ENCODING_SIZE {
             return None;
           }
+          seen_non_witness = true;
           let mut value = Cursor::new(pair.value);
           let tx = value.transaction()?;
           if value.remaining() != 0 {
@@ -175,9 +179,10 @@ pub(crate) fn psbt_scan(bytes: &[u8]) -> Option<PsbtScan> {
           total_witness_items = total_witness_items.saturating_add(tx.total_witness_items);
         }
         PSBT_IN_FINAL_SCRIPTWITNESS => {
-          if pair.value.len() > MAX_ENCODING_SIZE {
+          if seen_final_witness || pair.value.len() > MAX_ENCODING_SIZE {
             return None;
           }
+          seen_final_witness = true;
           let mut value = Cursor::new(pair.value);
           let count = value.witness()?;
           if value.remaining() != 0 {

@@ -691,6 +691,21 @@ fn verify_auto(
     };
   }
 
+  if !policy.allow_simple && !policy.allow_full {
+    if !policy.allow_legacy {
+      return not_allowed(Variant::Simple);
+    }
+    if signature.len() > MAX_LEGACY_ENCODED_SIZE {
+      return report(
+        DetectedVariant::Standard(Variant::Legacy),
+        Verification::Invalid(Error::EncodedSignatureTooLong {
+          length: signature.len(),
+          max: MAX_LEGACY_ENCODED_SIZE,
+        }),
+      );
+    }
+  }
+
   if signature.len() > MAX_ENCODED_SIZE {
     return report(
       DetectedVariant::Standard(Variant::Simple),
@@ -1096,7 +1111,6 @@ fn verify_spends(to_sign: &Transaction, spends: &[Spend], allow_interpreter: boo
       spend,
       &mut sighash_cache,
       base_size,
-      allow_interpreter,
       &mut interpreter_budget,
     ) {
       Ok(InputVerification::Valid) => {}
@@ -1187,7 +1201,6 @@ fn verify_input(
   spend: &Spend,
   sighash_cache: &mut SighashCache<&Transaction>,
   base_size: usize,
-  allow_interpreter: bool,
   interpreter_budget: &mut InterpreterBudget,
 ) -> Result<InputVerification> {
   if spend.has_naked_zero_timelock() {
@@ -1219,7 +1232,8 @@ fn verify_input(
       *annex,
       path,
       sighash_cache,
-      allow_interpreter,
+      base_size,
+      interpreter_budget,
     )?,
     // Segwit versions reserved for upgrades are an upgradeable rule.
     SpendKind::UnknownWitness => Some(InputVerification::Inconclusive),

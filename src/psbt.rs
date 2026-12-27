@@ -45,7 +45,7 @@ pub fn detect_bip322_psbt(psbt: &Psbt) -> Option<Bip322Psbt> {
   }
 
   let non_witness_utxo = if let Some(tx) = &first.non_witness_utxo {
-    if tx.compute_txid() != first_txin.previous_output.txid {
+    if tx.total_size() > MAX_ENCODING_SIZE || tx.compute_txid() != first_txin.previous_output.txid {
       return None;
     }
     Some(tx.output.get(first_txin.previous_output.vout as usize)?)

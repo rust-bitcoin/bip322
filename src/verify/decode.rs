@@ -95,10 +95,7 @@ pub(crate) fn witness_from_bytes(bytes: &[u8]) -> Result<Witness> {
   if bytes.len() > MAX_ENCODING_SIZE {
     return Err(Error::ToSignInvalid);
   }
-  if !matches!(
-    preflight::witness_with_limit(bytes, None),
-    preflight::Check::Valid(())
-  ) {
+  if !preflight::witness(bytes) {
     return Err(Error::InvalidWitness);
   }
 
@@ -120,10 +117,7 @@ fn decode_tx_inner(
   if bytes.len() > MAX_ENCODING_SIZE {
     return Err(Error::ToSignInvalid);
   }
-  if !matches!(
-    preflight::transaction_with_limit(bytes, None),
-    preflight::Check::Valid(())
-  ) {
+  if !preflight::transaction(bytes) {
     return Err(Error::ToSignInvalid);
   }
 

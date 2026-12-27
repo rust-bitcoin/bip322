@@ -531,6 +531,11 @@ fn encoded_psbt_non_witness_utxo_over_the_witness_budget_is_inconclusive() {
 fn witness_item_limit_boundaries_are_inclusive() {
   assert_eq!(MAX_WITNESS_ITEMS, 1003);
 
+  assert_eq!(
+    preflight::witness_with_limit(&[0xff], Some(MAX_WITNESS_ITEMS)),
+    preflight::Check::Malformed
+  );
+
   let at_limit = witness_with_empty_items(MAX_WITNESS_ITEMS, &[]);
   let mut bytes = Vec::new();
   at_limit.consensus_encode(&mut bytes).unwrap();
@@ -597,6 +602,10 @@ fn witness_item_limit_boundaries_are_inclusive() {
   assert_eq!(
     preflight::transaction_with_limit(&tx_bytes, Some(4)),
     preflight::Check::OverLimit
+  );
+  assert_eq!(
+    preflight::transaction_with_limit(&[0xff], Some(5)),
+    preflight::Check::Malformed
   );
   assert_eq!(
     preflight::transaction_with_limit(&tx_bytes, None),
@@ -1218,6 +1227,56 @@ fn psbt_preflight_rejects_trailing_bytes_inside_input_values_and_single_input_ov
     ));
   }
 
+  // Duplicate PSBT_IN_FINAL_SCRIPTWITNESS (0x08) or PSBT_IN_NON_WITNESS_UTXO (0x00)
+  // within one input map is malformed (BIP-174 DuplicateKey) and must return
+  // Invalid(ToSignInvalid) even when the summed witness items exceed
+  // MAX_PSBT_WITNESS_ITEMS.
+  let half_plus_one = witness_with_empty_items(MAX_PSBT_WITNESS_ITEMS / 2 + 1, &[]);
+  let dup_witness_bytes = bitcoin::consensus::serialize(&half_plus_one);
+  let dup_tx_bytes = bitcoin::consensus::serialize(&Transaction {
+    version: Version(2),
+    lock_time: LockTime::ZERO,
+    input: vec![TxIn {
+      witness: half_plus_one,
+      ..TxIn::default()
+    }],
+    output: vec![TxOut {
+      value: Amount::ZERO,
+      script_pubkey: ScriptBuf::new(),
+    }],
+  });
+  for (key_type, value_bytes) in [(0x08u8, dup_witness_bytes), (0x00u8, dup_tx_bytes)] {
+    let mut raw = b"psbt\xff".to_vec();
+    raw.push(1);
+    raw.push(0x00);
+    bitcoin::consensus::encode::VarInt(unsigned_bytes.len() as u64)
+      .consensus_encode(&mut raw)
+      .unwrap();
+    raw.extend_from_slice(&unsigned_bytes);
+    raw.push(0); // end global
+    for _ in 0..2 {
+      raw.push(1);
+      raw.push(key_type);
+      bitcoin::consensus::encode::VarInt(value_bytes.len() as u64)
+        .consensus_encode(&mut raw)
+        .unwrap();
+      raw.extend_from_slice(&value_bytes);
+    }
+    raw.push(0); // end input 0
+    raw.push(0); // end input 1
+    raw.push(0); // end output 0
+
+    assert!(preflight::psbt_scan(&raw).is_none());
+    let encoded = format!(
+      "{POF_SIGNATURE_PREFIX}{}",
+      general_purpose::STANDARD.encode(&raw)
+    );
+    assert!(matches!(
+      verify_pof(&address, POF_P2TR_MESSAGE, &encoded),
+      Verification::Invalid(Error::ToSignInvalid)
+    ));
+  }
+
   // A 1-input PoF PSBT exceeding MAX_PSBT_WITNESS_ITEMS must be rejected as
   // Invalid(ToSignInvalid) on both typed and encoded paths (inputs < 2 precedes
   // local resource limits).
@@ -1379,6 +1438,20 @@ fn tapscript_interpreter_is_bounded_by_sigop_count_and_script_size() {
   .is_inconclusive());
   assert!(verify_transaction(&multi_addr, "foo", &multi_tx).is_inconclusive());
   assert!(verify_full(&multi_addr, "foo", &Proof::Full(multi_tx).to_string()).is_inconclusive());
+
+  // Same 65-sigop multi_a tapscript WITH annex and SIGHASH_NONE signatures:
+  // annexed non-template path also respects InterpreterBudget and returns
+  // Inconclusive rather than running verify_taproot_annex_required_rules.
+  let mut annexed_multi_witness = Witness::new();
+  let mut none_sig = vec![1u8; 65];
+  none_sig[64] = TapSighashType::None as u8;
+  for _ in 0..=MAX_INTERPRETER_SIGOPS {
+    annexed_multi_witness.push(&none_sig);
+  }
+  annexed_multi_witness.push(multi_a_script.as_bytes());
+  annexed_multi_witness.push(&multi_cb);
+  annexed_multi_witness.push([0x50u8]);
+  assert!(verify_witness(&multi_addr, "foo", &annexed_multi_witness).is_inconclusive());
 
   // Uncommitted control block on the exact same 65-sigop tapscript must fail
   // Taproot commitment as Invalid(ScriptNotSatisfied), NEVER Inconclusive.

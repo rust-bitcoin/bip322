@@ -1731,6 +1731,42 @@ fn verifier_policy_rejects_pof_pre_decode_enforces_timelocks_and_selective_compa
     })
   ));
 
+  // Pre-decode policy bounds for restrictive verifiers:
+  // 1) PoF-only verifier rejects unprefixed invalid Base64 before decoding.
+  let pof_only = Verifier::new()
+    .allow_simple(false)
+    .allow_full(false)
+    .allow_legacy(false);
+  assert!(matches!(
+    pof_only.verify(&segwit, "m", "!!!not-base64!!!").error(),
+    Some(Error::VariantNotAllowed {
+      variant: Variant::Simple
+    })
+  ));
+  // 2) Legacy-only verifier accepts 88-char legacy signatures and rejects > MAX_LEGACY_ENCODED_SIZE
+  //    before Base64 decoding.
+  let legacy_only = Verifier::new()
+    .allow_simple(false)
+    .allow_full(false)
+    .allow_proof_of_funds(false);
+  assert_eq!(legacy_str.len(), MAX_LEGACY_ENCODED_SIZE);
+  assert!(legacy_only
+    .verify(&legacy_addr, "m", &legacy_str)
+    .is_valid());
+  let over_legacy_b64 = "!".repeat(MAX_LEGACY_ENCODED_SIZE + 1);
+  let over_legacy_report = legacy_only.verify(&legacy_addr, "m", &over_legacy_b64);
+  assert_eq!(
+    over_legacy_report.variant,
+    DetectedVariant::Standard(Variant::Legacy)
+  );
+  assert!(matches!(
+    over_legacy_report.error(),
+    Some(Error::EncodedSignatureTooLong {
+      length,
+      max: MAX_LEGACY_ENCODED_SIZE,
+    }) if *length == MAX_LEGACY_ENCODED_SIZE + 1
+  ));
+
   assert_eq!(Verifier::default(), Verifier::new());
 
   // Unprefixed Base64 witness with 166 items starts with "pof" (0xa6 0x87 0xc0...)

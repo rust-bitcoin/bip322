@@ -335,34 +335,30 @@ fn check_pof(addr: &Address, message: &[u8], payload: &str, encoded: &bip322::Ve
     PayloadDecode::Ok(bytes) => match preflight::psbt_with_limit(&bytes, None) {
       Check::Malformed => assert!(encoded.is_invalid(), "malformed psbt must be Invalid"),
       Check::OverLimit => unreachable!("unbounded psbt_with_limit never returns OverLimit"),
-      Check::Valid(shape) if shape.inputs < 2 || shape.outputs != 1 => {
-        assert!(
-          encoded.is_invalid(),
-          "pof with inputs < 2 or outputs != 1 must be Invalid"
-        );
-      }
-      Check::Valid(shape) if shape.inputs > MAX_PROOF_INPUTS => {
-        assert!(
-          encoded.is_inconclusive(),
-          "excessive pof inputs must be Inconclusive"
-        );
-      }
-      Check::Valid(_) => {
-        if let Some((pairs, trailing_bytes)) = preflight::psbt_pair_count(&bytes) {
-          if trailing_bytes {
-            assert!(
-              encoded.is_invalid(),
-              "pof with trailing bytes must be Invalid"
-            );
-            return;
-          }
-          if pairs > MAX_PSBT_MAP_PAIRS {
-            assert!(
-              encoded.is_inconclusive(),
-              "pof exceeding MAX_PSBT_MAP_PAIRS must be Inconclusive"
-            );
-            return;
-          }
+      Check::Valid(shape) => {
+        let Some((pairs, trailing_bytes)) = preflight::psbt_pair_count(&bytes) else {
+          unreachable!("psbt_with_limit succeeded so psbt_pair_count must return Some");
+        };
+        if trailing_bytes {
+          assert!(
+            encoded.is_invalid(),
+            "pof with trailing bytes must be Invalid"
+          );
+          return;
+        }
+        if shape.inputs < 2 || shape.outputs != 1 {
+          assert!(
+            encoded.is_invalid(),
+            "pof with inputs < 2 or outputs != 1 must be Invalid"
+          );
+          return;
+        }
+        if shape.inputs > MAX_PROOF_INPUTS || pairs > MAX_PSBT_MAP_PAIRS {
+          assert!(
+            encoded.is_inconclusive(),
+            "pof exceeding local PSBT limits must be Inconclusive"
+          );
+          return;
         }
         let mut reader = bytes.as_slice();
         match Psbt::deserialize_from_reader(&mut reader) {
