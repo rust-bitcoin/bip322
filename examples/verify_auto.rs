@@ -2,16 +2,25 @@
 //! explicit choice between strict BIP-322 and opt-in wallet compatibility.
 
 use {
-  bip322::{compat, sign_legacy, Proof, Variant},
+  bip322::{
+    compat::{self, DetectedVariant},
+    sign_legacy, Proof, Variant,
+  },
   bitcoin::{Address, Network, PrivateKey},
   std::str::FromStr,
 };
 
 fn main() {
+  // Single-network services should check the network prefix with `require_network`.
+  // Network-agnostic verifiers (websites, CLIs) can use `.assume_checked()` instead,
+  // since BIP-322 binds `scriptPubKey` rather than the address's network prefix.
   let address = Address::from_str("14vV3aCHBeStb5bkenkNHbe2YAFinYdXgc")
     .unwrap()
     .require_network(Network::Bitcoin)
     .unwrap();
+  let _network_agnostic = Address::from_str("14vV3aCHBeStb5bkenkNHbe2YAFinYdXgc")
+    .unwrap()
+    .assume_checked();
   let message = "Hello World";
   let key = PrivateKey::from_wif("L3VFeEujGtevx9w18HD1fhRbCH67Az2dpCymeRE1SoPK6XQtaN2k").unwrap();
 
@@ -32,6 +41,9 @@ fn main() {
 
   // 3. Or accept non-standard wallet formats too (Xverse P2SH simple witnesses,
   //    BIP-137 ECDSA on SegWit addresses with flags 35..=42). Opt-in per service.
-  let (_variant, verdict) = compat::verify(&address, message, &signature);
+  //    Use `compat::verify_detailed` if you also need `claimed_utxos` from a valid PoF.
+  let (detected, verdict) = compat::verify(&address, message, &signature);
+  assert_eq!(detected, DetectedVariant::Standard(Variant::Legacy));
+  assert!(detected.is_strict());
   assert!(verdict.is_valid());
 }
