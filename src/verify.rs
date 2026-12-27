@@ -591,24 +591,6 @@ pub fn verify_detailed(
   }
 }
 
-/// Variant detected from an explicit BIP-322 prefix or Base64 PSBT magic.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PrefixedVariant {
-  Simple,
-  Full,
-  ProofOfFunds,
-}
-
-impl PrefixedVariant {
-  pub(crate) const fn into_variant(self) -> Variant {
-    match self {
-      PrefixedVariant::Simple => Variant::Simple,
-      PrefixedVariant::Full => Variant::Full,
-      PrefixedVariant::ProofOfFunds => Variant::ProofOfFunds,
-    }
-  }
-}
-
 /// Variant detected structurally from decoded unprefixed non-PSBT bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UnprefixedVariant {
@@ -621,21 +603,11 @@ pub(crate) enum UnprefixedVariant {
 /// total length is not Base64-aligned) or unprefixed Base64 PSBT magic
 /// (`psbt\xff`).
 pub(crate) fn prefixed_or_pof_variant(encoded: &str) -> Option<PrefixedVariant> {
-  if encoded.len() % 4 != 0 {
-    if encoded.starts_with(SIMPLE_SIGNATURE_PREFIX) {
-      return Some(PrefixedVariant::Simple);
-    } else if encoded.starts_with(FULL_SIGNATURE_PREFIX) {
-      return Some(PrefixedVariant::Full);
-    } else if encoded.starts_with(POF_SIGNATURE_PREFIX) {
-      return Some(PrefixedVariant::ProofOfFunds);
-    }
+  if let Some((variant, _)) = split_variant_prefix(encoded) {
+    return Some(variant);
   }
 
-  if has_base64_psbt_magic(encoded) {
-    Some(PrefixedVariant::ProofOfFunds)
-  } else {
-    None
-  }
+  has_base64_psbt_magic(encoded).then_some(PrefixedVariant::ProofOfFunds)
 }
 
 /// Classifies decoded bytes from an unprefixed, non-PSBT signature payload.
@@ -1001,14 +973,14 @@ fn verify_psbt_inner(
 
   let unsigned_tx = &psbt.unsigned_tx;
 
-  if unsigned_tx.input.len() < 2 || unsigned_tx.input[0].previous_output != to_spend_outpoint {
+  if unsigned_tx.input[0].previous_output != to_spend_outpoint {
     return (Verification::Invalid(Error::ToSignInvalid), Vec::new());
   }
   if let Err(error) = validate_psbt_structure(psbt) {
     return (Verification::Invalid(error), Vec::new());
   }
 
-  if !is_bip322_output(&unsigned_tx.output) || unsigned_tx.weight() > bitcoin::Weight::MAX_BLOCK {
+  if !is_bip322_output(&unsigned_tx.output) {
     return (Verification::Invalid(Error::ToSignInvalid), Vec::new());
   }
 
@@ -1177,13 +1149,13 @@ fn exceeds_legacy_template_budget(base_size: usize, spends: &[Spend]) -> bool {
 
 /// Running CPU budget for the miniscript fallback interpreter across all
 /// inputs of a transaction.
-struct InterpreterBudget {
+pub(crate) struct InterpreterBudget {
   remaining_sigops: usize,
   remaining_sighash_bytes: usize,
 }
 
 impl InterpreterBudget {
-  fn new(allow_interpreter: bool) -> Self {
+  pub(crate) fn new(allow_interpreter: bool) -> Self {
     if allow_interpreter {
       Self {
         remaining_sigops: MAX_INTERPRETER_SIGOPS,
@@ -1197,7 +1169,7 @@ impl InterpreterBudget {
     }
   }
 
-  fn try_consume(&mut self, sigops: usize, base_size: usize) -> bool {
+  pub(crate) fn try_consume(&mut self, sigops: usize, base_size: usize) -> bool {
     let Some(sighash_bytes) = sigops.checked_mul(base_size) else {
       return false;
     };

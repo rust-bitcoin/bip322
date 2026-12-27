@@ -473,21 +473,56 @@ fn encoded_p2sh_witnesses_over_the_item_limit_are_rejected_when_invalid() {
 
 #[test]
 fn encoded_psbt_non_witness_utxo_over_the_witness_budget_is_inconclusive() {
-  let (address, mut psbt) =
+  let (address, base_psbt) =
     pof_with_bare_proof_input(ScriptBuf::new_p2pkh(&bitcoin::PubkeyHash::all_zeros()));
-  let prev_tx = psbt.inputs[1].non_witness_utxo.as_mut().unwrap();
-  prev_tx.input[0].witness = witness_with_empty_items(MAX_PSBT_WITNESS_ITEMS + 1, &[]);
+  let challenge_items = base_psbt.inputs[0]
+    .final_script_witness
+    .as_ref()
+    .map_or(0, Witness::len);
 
-  let encoded = format!(
+  // At exact MAX_PSBT_WITNESS_ITEMS, decoding succeeds and verification runs
+  // (failing as Invalid rather than returning Inconclusive / ResourceLimit).
+  let mut exact_psbt = base_psbt.clone();
+  exact_psbt.unsigned_tx.input[0].previous_output.vout = 1;
+  exact_psbt.inputs[1]
+    .non_witness_utxo
+    .as_mut()
+    .unwrap()
+    .input[0]
+    .witness = witness_with_empty_items(MAX_PSBT_WITNESS_ITEMS - challenge_items, &[]);
+  let exact_encoded = format!(
     "{POF_SIGNATURE_PREFIX}{}",
-    general_purpose::STANDARD.encode(psbt.serialize())
+    general_purpose::STANDARD.encode(exact_psbt.serialize())
+  );
+  assert!(Proof::from_base64(&exact_encoded).is_ok());
+  assert!(matches!(
+    verify_psbt(&address, POF_P2TR_MESSAGE, &exact_psbt),
+    Verification::Invalid(Error::ToSignInvalid)
+  ));
+  assert!(matches!(
+    verify_pof(&address, POF_P2TR_MESSAGE, &exact_encoded),
+    Verification::Invalid(Error::ToSignInvalid)
+  ));
+
+  // At MAX_PSBT_WITNESS_ITEMS + 1, both decode_psbt_bytes (Proof::from_base64)
+  // and verify_psbt / verify_pof trigger the resource limit.
+  let mut over_psbt = base_psbt;
+  over_psbt.inputs[1].non_witness_utxo.as_mut().unwrap().input[0].witness =
+    witness_with_empty_items(MAX_PSBT_WITNESS_ITEMS - challenge_items + 1, &[]);
+  let over_encoded = format!(
+    "{POF_SIGNATURE_PREFIX}{}",
+    general_purpose::STANDARD.encode(over_psbt.serialize())
   );
   assert!(matches!(
-    verify_psbt(&address, POF_P2TR_MESSAGE, &psbt),
+    Proof::from_base64(&over_encoded),
+    Err(Error::ResourceLimit)
+  ));
+  assert!(matches!(
+    verify_psbt(&address, POF_P2TR_MESSAGE, &over_psbt),
     Verification::Inconclusive
   ));
   assert!(matches!(
-    verify_pof(&address, POF_P2TR_MESSAGE, &encoded),
+    verify_pof(&address, POF_P2TR_MESSAGE, &over_encoded),
     Verification::Inconclusive
   ));
 }
@@ -547,6 +582,42 @@ fn witness_item_limit_boundaries_are_inclusive() {
     preflight::psbt_with_limit(&psbt_bytes, None),
     preflight::Check::Valid(shape)
   );
+
+  let (_, mut tx) = full_p2wpkh_to_sign();
+  tx.input[0].witness = witness_with_empty_items(5, &[]);
+  let tx_bytes = bitcoin::consensus::serialize(&tx);
+  assert_eq!(
+    preflight::transaction_with_limit(&tx_bytes, Some(6)),
+    preflight::Check::Valid(())
+  );
+  assert_eq!(
+    preflight::transaction_with_limit(&tx_bytes, Some(5)),
+    preflight::Check::Valid(())
+  );
+  assert_eq!(
+    preflight::transaction_with_limit(&tx_bytes, Some(4)),
+    preflight::Check::OverLimit
+  );
+  assert_eq!(
+    preflight::transaction_with_limit(&tx_bytes, None),
+    preflight::Check::Valid(())
+  );
+
+  #[cfg(feature = "fuzzing")]
+  {
+    assert_eq!(preflight::psbt_pair_count(b"not-a-psbt"), None);
+    let Some((pairs, trailing)) = preflight::psbt_pair_count(&psbt_bytes) else {
+      panic!("expected valid psbt_pair_count");
+    };
+    assert!(pairs > 1, "expected multiple PSBT pairs, got {pairs}");
+    assert!(!trailing);
+    let mut with_trailing = psbt_bytes.clone();
+    with_trailing.push(0);
+    assert_eq!(
+      preflight::psbt_pair_count(&with_trailing),
+      Some((pairs, true))
+    );
+  }
 }
 
 #[test]
@@ -1325,33 +1396,337 @@ fn tapscript_interpreter_is_bounded_by_sigop_count_and_script_size() {
     Verification::Invalid(Error::ScriptNotSatisfied)
   ));
 
-  // Large tapscript (> MAX_INTERPRETER_SCRIPT_SIZE = 10_000 bytes) with a
-  // single bad signature skips Interpreter::from_txdata and returns
-  // Inconclusive on both non-annex and annexed paths.
-  let mut huge_bytes = vec![opcodes::all::OP_NOP.to_u8(); MAX_INTERPRETER_SCRIPT_SIZE];
-  huge_bytes.push(opcodes::all::OP_PUSHBYTES_32.to_u8());
-  huge_bytes.extend_from_slice(&xonly.serialize());
-  huge_bytes.push(opcodes::all::OP_CHECKSIG.to_u8());
-  let huge_script = ScriptBuf::from_bytes(huge_bytes);
-  assert!(huge_script.len() > MAX_INTERPRETER_SCRIPT_SIZE);
+  // Large miniscript-parseable tapscript at exact MAX_INTERPRETER_SCRIPT_SIZE
+  // (10_000 bytes) vs MAX_INTERPRETER_SCRIPT_SIZE + 1 (10_001 bytes).
+  // Using a real miniscript (`and_v(v:pk(xonly), and_v(<balanced v:sha256/v:older tree>, older(1)))`,
+  // 1 sigop) ensures bypassing the size guard actually parses and rejects the
+  // SIGHASH_NONE signature as Invalid.
+  let build_miniscript_tapscript = |target_len: usize| -> ScriptBuf {
+    let sha_leaf = format!("v:sha256({})", "00".repeat(32));
+    // v:pk(xonly) = 34 B; 255 * v:sha256 = 9945 B; trailing older(1) = 2 B => 9981 B.
+    // v:older(17) = 4 B, v:older(128) = 5 B, v:older(32768) = 6 B; and_v adds 0 B.
+    let mut v_leaves = Vec::with_capacity(259);
+    match target_len {
+      10_000 => {
+        // + 6 + 5 + 4 + 4 = +19 B => 10_000 B
+        v_leaves.extend(
+          [
+            "v:older(32768)",
+            "v:older(128)",
+            "v:older(17)",
+            "v:older(17)",
+          ]
+          .map(String::from),
+        );
+      }
+      10_001 => {
+        // + 6 + 5 + 5 + 4 = +20 B => 10_001 B
+        v_leaves.extend(
+          [
+            "v:older(32768)",
+            "v:older(128)",
+            "v:older(128)",
+            "v:older(17)",
+          ]
+          .map(String::from),
+        );
+      }
+      _ => unreachable!("unsupported target length {target_len}"),
+    }
+    v_leaves.extend(std::iter::repeat(sha_leaf).take(255));
 
-  let (huge_addr, mut huge_tx, _, huge_cb) =
-    p2tr_script_path_spend(&huge_script, &key, TapSighashType::Default);
-  let mut huge_witness = Witness::from_slice(&[
-    vec![0u8; 64], // invalid sig would fail if interpreter ran
-    huge_script.as_bytes().to_vec(),
-    huge_cb.clone(),
-  ]);
-  huge_tx.input[0].witness = huge_witness.clone();
-  assert!(verify_witness(&huge_addr, "foo", &huge_witness).is_inconclusive());
-  assert!(verify_transaction(&huge_addr, "foo", &huge_tx).is_inconclusive());
+    fn fold_and_v(leaves: &[String]) -> String {
+      if leaves.len() == 1 {
+        return leaves[0].clone();
+      }
+      let mid = leaves.len() / 2;
+      format!(
+        "and_v({},{})",
+        fold_and_v(&leaves[..mid]),
+        fold_and_v(&leaves[mid..])
+      )
+    }
 
-  // With annex present (routes through verify_taproot_annex_required_rules):
-  // also skips Interpreter::from_txdata and returns Inconclusive.
-  huge_witness.push([0x50u8]);
-  huge_tx.input[0].witness = huge_witness.clone();
-  assert!(verify_witness(&huge_addr, "foo", &huge_witness).is_inconclusive());
-  assert!(verify_transaction(&huge_addr, "foo", &huge_tx).is_inconclusive());
+    let expr = format!(
+      "and_v(v:pk({xonly}),and_v({},older(1)))",
+      fold_and_v(&v_leaves)
+    );
+    let ms: miniscript::Miniscript<XOnlyPublicKey, miniscript::Tap> = expr.parse().unwrap();
+    let script = ms.encode();
+    assert_eq!(script.len(), target_len);
+    script
+  };
+
+  // Use a 65-byte SIGHASH_NONE signature so BOTH `verify_with_interpreter`
+  // (bad sig / bad sighash) and `verify_taproot_annex_required_rules`
+  // (`iter_assume_sigs()` -> `check_required_signature`) reject at 10_000 B.
+  let mut bad_sighash_sig = vec![1u8; 65];
+  bad_sighash_sig[64] = TapSighashType::None as u8;
+
+  for (target_len, expect_invalid) in [
+    (MAX_INTERPRETER_SCRIPT_SIZE, true),
+    (MAX_INTERPRETER_SCRIPT_SIZE + 1, false),
+  ] {
+    let script = build_miniscript_tapscript(target_len);
+    let (script_addr, mut script_tx, _, script_cb) =
+      p2tr_script_path_spend(&script, &key, TapSighashType::Default);
+
+    // Witness stack bottom-to-top: 255 dummy 32-byte preimages, then `sig` on top for `v:pk`.
+    let mut witness = Witness::new();
+    for _ in 0..255 {
+      witness.push([0u8; 32]);
+    }
+    witness.push(&bad_sighash_sig);
+    witness.push(script.as_bytes());
+    witness.push(&script_cb);
+    script_tx.input[0].witness = witness.clone();
+
+    if expect_invalid {
+      assert!(
+        verify_witness(&script_addr, "foo", &witness).is_invalid(),
+        "exact {target_len}B tapscript must run interpreter and return Invalid"
+      );
+      assert!(verify_transaction(&script_addr, "foo", &script_tx).is_invalid());
+    } else {
+      assert!(
+        verify_witness(&script_addr, "foo", &witness).is_inconclusive(),
+        "{target_len}B tapscript must skip interpreter and return Inconclusive"
+      );
+      assert!(verify_transaction(&script_addr, "foo", &script_tx).is_inconclusive());
+    }
+
+    // With annex present (routes through verify_taproot_annex_required_rules).
+    witness.push([0x50u8]);
+    script_tx.input[0].witness = witness.clone();
+    if expect_invalid {
+      assert!(
+        matches!(
+          verify_witness(&script_addr, "foo", &witness),
+          Verification::Invalid(Error::SigHashTypeUnsupported { .. })
+        ),
+        "exact {target_len}B annexed tapscript must run required-rule check"
+      );
+      assert!(matches!(
+        verify_transaction(&script_addr, "foo", &script_tx),
+        Verification::Invalid(Error::SigHashTypeUnsupported { .. })
+      ));
+    } else {
+      assert!(
+        verify_witness(&script_addr, "foo", &witness).is_inconclusive(),
+        "{target_len}B annexed tapscript must skip interpreter and return Inconclusive"
+      );
+      assert!(verify_transaction(&script_addr, "foo", &script_tx).is_inconclusive());
+    }
+  }
+}
+
+#[test]
+fn base64_length_matches_padded_encoding() {
+  for (bytes, expected) in [
+    (0, 0),
+    (1, 4),
+    (2, 4),
+    (3, 4),
+    (4, 8),
+    (65, 88),
+    (MAX_ENCODING_SIZE, MAX_ENCODED_SIZE),
+    (MAX_POF_DECODED_SIZE, MAX_POF_ENCODED_SIZE),
+  ] {
+    assert_eq!(base64_length(bytes), expected);
+  }
+}
+
+#[test]
+fn interpreter_budget_enforces_exact_sigop_and_sighash_byte_boundaries() {
+  use crate::verify::InterpreterBudget;
+
+  // Disabled interpreter has zero budget.
+  let mut disabled = InterpreterBudget::new(false);
+  assert!(!disabled.try_consume(1, 1));
+
+  // Exact MAX_INTERPRETER_SIGOPS (64) succeeds; +1 fails.
+  let mut exact_sigops = InterpreterBudget::new(true);
+  assert!(exact_sigops.try_consume(MAX_INTERPRETER_SIGOPS, 1));
+  assert!(!exact_sigops.try_consume(1, 1));
+  assert!(!InterpreterBudget::new(true).try_consume(MAX_INTERPRETER_SIGOPS + 1, 1));
+
+  // Exact MAX_INTERPRETER_SIGHASH_BYTES (32 MiB) succeeds; +1 fails.
+  let mut exact_bytes = InterpreterBudget::new(true);
+  assert!(exact_bytes.try_consume(1, MAX_INTERPRETER_SIGHASH_BYTES));
+  assert!(!exact_bytes.try_consume(1, 1));
+  assert!(!InterpreterBudget::new(true).try_consume(1, MAX_INTERPRETER_SIGHASH_BYTES + 1));
+
+  // Cumulative sigop depletion across multiple inputs.
+  let mut multi_sigops = InterpreterBudget::new(true);
+  assert!(multi_sigops.try_consume(40, 1));
+  assert!(!multi_sigops.try_consume(25, 1));
+  assert!(multi_sigops.try_consume(24, 1));
+  assert!(!multi_sigops.try_consume(1, 1));
+
+  // Cumulative sighash-byte depletion across multiple inputs (also pins
+  // MAX_INTERPRETER_SIGHASH_BYTES = 32 MiB against smaller values).
+  let mut multi_bytes = InterpreterBudget::new(true);
+  assert!(multi_bytes.try_consume(1, 20 * 1024 * 1024));
+  assert!(!multi_bytes.try_consume(1, 12 * 1024 * 1024 + 1));
+  assert!(multi_bytes.try_consume(1, 12 * 1024 * 1024));
+  assert!(!multi_bytes.try_consume(1, 1));
+
+  // Overflow in sigops * base_size is rejected without panicking.
+  assert!(!InterpreterBudget::new(true).try_consume(usize::MAX, 2));
+}
+
+#[test]
+fn legacy_template_sighash_budget_bounds_p2pkh_and_p2sh_multisig_only() {
+  let secp = Secp256k1::new();
+  let key = pk(WIF_PRIVATE_KEY);
+  let pubkey = key.public_key(&secp);
+  let address = addr(SEGWIT_ADDRESS);
+  let to_spend = create_to_spend(&address, "legacy-budget");
+
+  // Helper building a 513-input PoF (1 P2WPKH challenge with a deliberately
+  // corrupted signature + 512 identical proof inputs) whose extracted
+  // `to_sign.base_size()` equals `target_base_size` exactly.
+  // Because 512 * 524_288 == 268_435_456 == MAX_LEGACY_SIGHASH_BYTES and
+  // 524_289 * 4 < Weight::MAX_BLOCK, we can test the exact boundary end-to-end.
+  let build_512_input_pof =
+    |proof_spk: ScriptBuf, tail_push: Option<&[u8]>, target_base_size: usize| -> Psbt {
+      const COUNT: usize = 512;
+      let prev_tx = Transaction {
+        version: Version(2),
+        lock_time: LockTime::ZERO,
+        input: vec![TxIn::default()],
+        output: (0..COUNT)
+          .map(|_| TxOut {
+            value: Amount::from_sat(1000),
+            script_pubkey: proof_spk.clone(),
+          })
+          .collect(),
+      };
+      let prev_txid = prev_tx.compute_txid();
+      let mut inputs = vec![TxIn {
+        previous_output: OutPoint {
+          txid: to_spend.compute_txid(),
+          vout: 0,
+        },
+        script_sig: ScriptBuf::new(),
+        sequence: Sequence::ZERO,
+        witness: Witness::new(),
+      }];
+      for vout in 0..COUNT as u32 {
+        inputs.push(TxIn {
+          previous_output: OutPoint {
+            txid: prev_txid,
+            vout,
+          },
+          script_sig: ScriptBuf::new(),
+          sequence: Sequence::ZERO,
+          witness: Witness::new(),
+        });
+      }
+      let unsigned = Transaction {
+        version: Version(0),
+        lock_time: LockTime::ZERO,
+        input: inputs,
+        output: vec![TxOut {
+          value: Amount::ZERO,
+          script_pubkey: op_return(),
+        }],
+      };
+      let mut psbt = Psbt::from_unsigned_tx(unsigned).unwrap();
+      psbt.inputs[0].witness_utxo = Some(to_spend.output[0].clone());
+      // Corrupted P2WPKH challenge signature -> returns Invalid whenever the
+      // legacy template budget does NOT short-circuit to Inconclusive.
+      psbt.inputs[0].final_script_witness =
+        Some(Witness::from_slice(&[vec![0x30, 0x06], pubkey.to_bytes()]));
+      psbt.inputs[1].non_witness_utxo = Some(prev_tx);
+
+      // Build a valid minimal push-only scriptSig of exact byte length `target_script_len`
+      // (using <= 520-byte chunks so stack item count and element size stay valid for P2SH)
+      // ending with the optional `tail_push` (redeem script).
+      let make_script_sig = |target_script_len: usize| -> ScriptBuf {
+        let tail_script = tail_push.map_or_else(ScriptBuf::new, |tail| {
+          ScriptBuf::builder()
+            .push_slice(push_bytes(tail))
+            .into_script()
+        });
+        let mut rem = target_script_len - tail_script.len();
+        let mut builder = ScriptBuf::builder();
+        while rem >= 483 {
+          // OP_PUSHDATA2 (3 B header) + 480 B payload = 483 B.
+          builder = builder.push_slice(push_bytes(&[0x22; 480]));
+          rem -= 483;
+        }
+        if rem >= 78 {
+          // OP_PUSHDATA1 (2 B header) + (rem - 2) B payload = rem B (76..=255 B payload is minimal).
+          let payload = (rem - 2).min(255);
+          builder = builder.push_slice(push_bytes(&vec![0x22; payload]));
+          rem -= payload + 2;
+        }
+        if rem >= 3 {
+          // OP_PUSHBYTES_N (1 B header) + (rem - 1) B payload = rem B (2..=75 B payload is minimal).
+          let payload = (rem - 1).min(75);
+          builder = builder.push_slice(push_bytes(&vec![0x22; payload]));
+          rem -= payload + 1;
+        }
+        let mut bytes = builder.into_bytes();
+        bytes.extend(std::iter::repeat(opcodes::all::OP_PUSHNUM_1.to_u8()).take(rem));
+        bytes.extend_from_slice(tail_script.as_bytes());
+        assert_eq!(bytes.len(), target_script_len);
+        ScriptBuf::from_bytes(bytes)
+      };
+
+      let per_input = make_script_sig(970);
+      for input in psbt.inputs.iter_mut().skip(1) {
+        input.final_script_sig = Some(per_input.clone());
+      }
+      let current_base = extract_tx_from_ref(&psbt).base_size();
+      let deficit = target_base_size - current_base;
+      // Both 970 and 970 + deficit (< 65_536) use a 3-byte CompactSize script_sig length,
+      // so growing the last input's scriptSig by `deficit` increases base_size by `deficit`.
+      psbt.inputs[COUNT].final_script_sig = Some(make_script_sig(per_input.len() + deficit));
+
+      let extracted = extract_tx_from_ref(&psbt);
+      assert_eq!(extracted.base_size(), target_base_size);
+      assert!(extracted.weight() <= bitcoin::Weight::MAX_BLOCK);
+      psbt
+    };
+
+  let exact_base = MAX_LEGACY_SIGHASH_BYTES / 512; // 524_288
+  assert_eq!(exact_base * 512, MAX_LEGACY_SIGHASH_BYTES);
+
+  // 1) P2PKH: exact MAX_LEGACY_SIGHASH_BYTES is NOT over budget (corrupted challenge -> Invalid);
+  //    +1 byte base_size exceeds budget -> Inconclusive.
+  let p2pkh_spk = ScriptBuf::new_p2pkh(&pubkey.pubkey_hash());
+  let p2pkh_exact = build_512_input_pof(p2pkh_spk.clone(), None, exact_base);
+  assert!(verify_psbt(&address, "legacy-budget", &p2pkh_exact).is_invalid());
+  let p2pkh_over = build_512_input_pof(p2pkh_spk, None, exact_base + 1);
+  assert!(verify_psbt(&address, "legacy-budget", &p2pkh_over).is_inconclusive());
+
+  // 2) P2SH 1-of-1 multisig: over budget -> Inconclusive.
+  let multisig_redeem = ScriptBuf::builder()
+    .push_int(1)
+    .push_key(&pubkey)
+    .push_int(1)
+    .push_opcode(opcodes::all::OP_CHECKMULTISIG)
+    .into_script();
+  let p2sh_multisig_spk = ScriptBuf::new_p2sh(&multisig_redeem.script_hash());
+  let p2sh_multisig_over = build_512_input_pof(
+    p2sh_multisig_spk,
+    Some(multisig_redeem.as_bytes()),
+    exact_base + 1,
+  );
+  assert!(verify_psbt(&address, "legacy-budget", &p2sh_multisig_over).is_inconclusive());
+
+  // 3) Non-multisig P2SH: contributes 0 to legacy_template_sighashes, so the same
+  //    base_size does NOT short-circuit to Inconclusive (corrupted challenge -> Invalid).
+  let non_multisig_redeem = inexpressible_script();
+  let p2sh_other_spk = ScriptBuf::new_p2sh(&non_multisig_redeem.script_hash());
+  let p2sh_other = build_512_input_pof(
+    p2sh_other_spk,
+    Some(non_multisig_redeem.as_bytes()),
+    exact_base + 1,
+  );
+  assert!(verify_psbt(&address, "legacy-budget", &p2sh_other).is_invalid());
 }
 
 #[test]

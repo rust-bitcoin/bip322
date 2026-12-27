@@ -1300,14 +1300,63 @@ fn non_minimal_push_in_unexecuted_branch_is_not_rejected_invalid() {
     Verification::Invalid(Error::InvalidWitness)
   ));
 
-  // OP_PUSHBYTES_1 0x00 (`0x01 0x00`) is minimal under Bitcoin consensus
-  // (unlike OP_0 which pushes empty bytes) and must NOT be rejected as
-  // non-minimal.
-  let push_zero_byte = ScriptBuf::from_bytes(vec![0x01, 0x00, 0x75, 0x51]); // <0x00> OP_DROP OP_1
-  let pz_addr = Address::p2wsh(&push_zero_byte, bitcoin::Network::Bitcoin);
-  let pz_witness = Witness::from_slice(&[push_zero_byte.as_bytes()]);
-  assert!(
-    verify_witness(&pz_addr, "spec2", &pz_witness).is_inconclusive(),
-    "OP_PUSHBYTES_1 0x00 is minimal and must not be rejected as Invalid"
-  );
+  // OP_PUSHBYTES_1 0x00 (`0x01 0x00`) and 0x11 (`0x01 0x11`) are minimal under
+  // Bitcoin consensus, while `0x01 0x01..=0x10` and `0x01 0x81` are non-minimal.
+  for minimal_byte in [0x00u8, 0x11] {
+    let script = ScriptBuf::from_bytes(vec![0x01, minimal_byte, 0x75, 0x51]);
+    let addr = Address::p2wsh(&script, bitcoin::Network::Bitcoin);
+    let witness = Witness::from_slice(&[script.as_bytes()]);
+    assert!(
+      verify_witness(&addr, "spec2", &witness).is_inconclusive(),
+      "OP_PUSHBYTES_1 0x{minimal_byte:02x} is minimal"
+    );
+  }
+  for non_minimal_byte in [0x01u8, 0x10, 0x81] {
+    let script = ScriptBuf::from_bytes(vec![0x01, non_minimal_byte, 0x75, 0x51]);
+    let addr = Address::p2wsh(&script, bitcoin::Network::Bitcoin);
+    let witness = Witness::from_slice(&[script.as_bytes()]);
+    assert!(
+      matches!(
+        verify_witness(&addr, "spec2", &witness),
+        Verification::Invalid(Error::InvalidWitness)
+      ),
+      "OP_PUSHBYTES_1 0x{non_minimal_byte:02x} must be rejected as non-minimal"
+    );
+  }
+
+  // OP_PUSHDATA2 (`0x4d`): 0xff bytes is non-minimal (Invalid), 0x100 bytes is minimal (Inconclusive).
+  let mut pushdata2_255 = vec![0x4d, 0xff, 0x00];
+  pushdata2_255.extend_from_slice(&[0xaa; 0xff]);
+  pushdata2_255.extend_from_slice(&[0x75, 0x51]);
+  let pd2_bad = ScriptBuf::from_bytes(pushdata2_255);
+  assert!(matches!(
+    verify_witness(
+      &Address::p2wsh(&pd2_bad, bitcoin::Network::Bitcoin),
+      "spec2",
+      &Witness::from_slice(&[pd2_bad.as_bytes()]),
+    ),
+    Verification::Invalid(Error::InvalidWitness)
+  ));
+
+  let mut pushdata2_256 = vec![0x4d, 0x00, 0x01];
+  pushdata2_256.extend_from_slice(&[0xaa; 0x100]);
+  pushdata2_256.extend_from_slice(&[0x75, 0x51]);
+  let pd2_ok = ScriptBuf::from_bytes(pushdata2_256);
+  assert!(verify_witness(
+    &Address::p2wsh(&pd2_ok, bitcoin::Network::Bitcoin),
+    "spec2",
+    &Witness::from_slice(&[pd2_ok.as_bytes()]),
+  )
+  .is_inconclusive());
+
+  // Unconditionally executed OP_PUSHDATA4 (`0x4e`) is always invalid.
+  let pushdata4 = ScriptBuf::from_bytes(vec![0x4e, 0x01, 0x00, 0x00, 0x00, 0xaa, 0x75, 0x51]);
+  assert!(matches!(
+    verify_witness(
+      &Address::p2wsh(&pushdata4, bitcoin::Network::Bitcoin),
+      "spec2",
+      &Witness::from_slice(&[pushdata4.as_bytes()]),
+    ),
+    Verification::Invalid(Error::InvalidWitness)
+  ));
 }

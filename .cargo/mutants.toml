@@ -1,0 +1,5 @@
+# TemporaryKeypair::drop wipes secret key bytes in memory via non_secure_erase(),
+# which cannot be observed from tests under #![forbid(unsafe_code)].
+exclude_re = [
+  "impl Drop for TemporaryKeypair",
+]

@@ -375,10 +375,9 @@ fn verify_bip137_checked(address: &Address, message: &[u8], signature: &[u8]) ->
     });
   }
 
-  let recovery_id = RecoveryId::from_i32(i32::from(recid))
-    .map_err(|err| Error::LegacyRecover { source: err.into() })?;
+  let recovery_id = RecoveryId::from_i32(i32::from(recid)).expect("recid is 0..=3");
   let recoverable = RecoverableSignature::from_compact(&signature[1..], recovery_id)
-    .map_err(|err| Error::LegacyRecover { source: err.into() })?;
+    .expect("signature is 65 bytes");
 
   let msg_hash = signed_msg_hash_bytes(message);
   let msg = Message::from_digest(msg_hash.to_byte_array());

@@ -402,12 +402,16 @@ fn p2sh_kind<'a>(txin: &'a TxIn, script_pubkey: &Script) -> Result<SpendKind<'a>
 
 /// Whether a push instruction at `offset` in `script_bytes` uses a minimal
 /// encoding per Bitcoin Core's `CheckMinimalPush` (`SCRIPT_VERIFY_MINIMALDATA`).
+///
+/// `OP_PUSHDATA4` (`0x4e`) requires `data.len() > 0xffff` to be minimal, which
+/// always exceeds `MAX_SCRIPT_ELEMENT_SIZE` (520 bytes), so an unconditionally
+/// executed `OP_PUSHDATA4` is never consensus-valid.
 fn is_minimal_push(opcode_byte: u8, data: &[u8]) -> bool {
   match opcode_byte {
     0x01 => !matches!(data, [0x81 | 1..=16]),
     0x4c => data.len() >= 76,
     0x4d => data.len() > 0xff,
-    0x4e => data.len() > 0xffff,
+    0x4e => false,
     _ => true,
   }
 }

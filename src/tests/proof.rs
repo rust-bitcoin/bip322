@@ -55,7 +55,8 @@ fn proof_roundtrips_all_variants_prefixed_and_unprefixed() {
     .unwrap(),
   )
   .unwrap();
-  let pof_proof = Proof::ProofOfFunds(pof_psbt);
+  let pof_proof = Proof::ProofOfFunds(pof_psbt.clone());
+  assert_eq!(Proof::from(pof_psbt), pof_proof);
   assert_eq!(pof_proof.variant(), Variant::ProofOfFunds);
   assert_eq!(pof_proof.variant().prefix(), Some("pof"));
   assert!(pof_proof.to_string().starts_with("pof"));
@@ -176,8 +177,28 @@ fn proof_from_base64_rejects_wrong_prefix_and_trailing_bytes() {
     Err(Error::EncodedSignatureTooLong { .. })
   ));
   assert!(matches!(
+    Proof::from_base64("not-base64!!!"),
+    Err(Error::SignatureDecode { .. })
+  ));
+  assert!(matches!(
+    Proof::from_base64_for_variant("not-base64!!!", Variant::Simple),
+    Err(Error::SignatureDecode { .. })
+  ));
+  assert!(matches!(
+    Proof::from_base64_for_variant("not-base64!!!", Variant::Full),
+    Err(Error::TransactionBase64Decode { .. })
+  ));
+  assert!(matches!(
+    Proof::from_base64_for_variant("not-base64!!!", Variant::ProofOfFunds),
+    Err(Error::TransactionBase64Decode { .. })
+  ));
+  assert!(matches!(
     Proof::from_base64_for_variant("not-base64!!!", Variant::Legacy),
     Err(Error::SignatureDecode { .. })
+  ));
+  assert!(matches!(
+    verify_full(&addr(SEGWIT_ADDRESS), "hello", "not-base64!!!"),
+    Verification::Invalid(Error::TransactionBase64Decode { .. })
   ));
 
   // Parse unprefixed simple and verify trailing garbage is rejected.
@@ -1248,6 +1269,23 @@ fn proof_claimed_utxos_resolves_segwit_legacy_and_inherited_non_witness_utxos() 
     witness_script: None,
   };
 
+  // Minimum 2-input PoF (challenge + 1 proven UTXO) succeeds in claimed_utxos.
+  let two_input_pof = sign_pof(
+    &addr(POF_P2TR_ADDRESS),
+    POF_P2TR_MESSAGE,
+    &[pk(POF_P2TR_CHALLENGE_KEY)],
+    None,
+    std::slice::from_ref(&segwit_input),
+  )
+  .unwrap();
+  assert_eq!(
+    two_input_pof.claimed_utxos().unwrap(),
+    vec![ClaimedUtxo {
+      outpoint: segwit_input.outpoint,
+      prevout: segwit_input.prevout.clone(),
+    }]
+  );
+
   let proof = sign_pof(
     &addr(POF_P2TR_ADDRESS),
     POF_P2TR_MESSAGE,
@@ -1452,11 +1490,48 @@ fn lock_params_verification_and_verify_report_timelock_helpers() {
   assert!(report.into_unconstrained_result().is_ok());
 
   let bad_report = verify_detailed(&segwit, "wrong", &simple);
+  assert!(!bad_report.is_valid());
+  assert!(!bad_report.is_valid_unconstrained());
+  assert!(!bad_report.is_inconclusive());
   assert!(bad_report.is_invalid());
+  assert_eq!(bad_report.lock_params(), None);
   assert!(bad_report.error().is_some());
   assert!(matches!(
-    bad_report.into_result(),
+    bad_report.into_unconstrained_result(),
     Err(VerifyError::Invalid { .. })
+  ));
+
+  let bad_report_res = verify_detailed(&segwit, "wrong", &simple);
+  assert!(matches!(
+    bad_report_res.into_result(),
+    Err(VerifyError::Invalid { .. })
+  ));
+
+  // Timelocked VerifyReport forwards non-default LockParams and rejects unconstrained checks.
+  let timelocks = LockParams {
+    lock_time: LockTime::from_height(850_000).unwrap(),
+    sequence: Sequence(144),
+  };
+  let timelocked_full = sign_full_with_options(
+    &segwit,
+    "locked-report",
+    &[key],
+    SignOptions::new().locks(timelocks),
+  )
+  .unwrap()
+  .to_string();
+  let locked_report = verify_detailed(&segwit, "locked-report", &timelocked_full);
+  assert!(locked_report.is_valid());
+  assert!(!locked_report.is_valid_unconstrained());
+  assert_eq!(locked_report.lock_params(), Some(timelocks));
+  assert!(matches!(
+    locked_report.into_unconstrained_result(),
+    Err(VerifyError::Invalid {
+      source: Error::Timelocked {
+        lock_time,
+        sequence: Sequence(144),
+      }
+    }) if lock_time == timelocks.lock_time
   ));
 }
 
@@ -1656,6 +1731,8 @@ fn verifier_policy_rejects_pof_pre_decode_enforces_timelocks_and_selective_compa
     })
   ));
 
+  assert_eq!(Verifier::default(), Verifier::new());
+
   // Unprefixed Base64 witness with 166 items starts with "pof" (0xa6 0x87 0xc0...)
   // and has len % 4 == 0: must NOT be misclassified as a `pof` prefix.
   let mut w166 = Witness::new();
@@ -1671,6 +1748,12 @@ fn verifier_policy_rejects_pof_pre_decode_enforces_timelocks_and_selective_compa
     .verify(&segwit, "m", &w166_b64);
   assert_eq!(report.variant, DetectedVariant::Standard(Variant::Simple));
   assert!(matches!(report.error(), Some(Error::InvalidWitness)));
+  // Also exercise strip_variant_prefix directly via verify_simple and Proof::from_base64_for_variant.
+  assert!(matches!(
+    verify_simple(&segwit, "m", &w166_b64),
+    Verification::Invalid(Error::InvalidWitness)
+  ));
+  assert!(Proof::from_base64_for_variant(&w166_b64, Variant::Simple).is_ok());
 }
 
 #[test]

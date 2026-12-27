@@ -87,15 +87,8 @@ pub(crate) const MAX_LEGACY_ENCODED_SIZE: usize = base64_length(65);
 pub const MAX_WITNESS_ITEMS: usize = MAX_STACK_SIZE + 3;
 
 /// The length of the padded Base64 encoding of `bytes` bytes.
-const fn base64_length(bytes: usize) -> usize {
-  let groups = match bytes.checked_add(2) {
-    Some(bytes) => bytes / 3,
-    None => return usize::MAX,
-  };
-  match groups.checked_mul(4) {
-    Some(length) => length,
-    None => usize::MAX,
-  }
+pub(crate) const fn base64_length(bytes: usize) -> usize {
+  bytes.div_ceil(3) * 4
 }
 
 /// Maximum total inputs (challenge plus proven UTXOs) allowed in a Proof of

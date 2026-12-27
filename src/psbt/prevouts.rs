@@ -1,11 +1,8 @@
 use super::*;
 
-/// Validates `value <= Amount::MAX_MONEY` and adds it to `total`, rejecting
-/// overflow or a sum exceeding `Amount::MAX_MONEY`.
+/// Adds `value` to `total`, rejecting overflow or a sum exceeding
+/// `Amount::MAX_MONEY`.
 pub(crate) fn checked_add_money(total: Amount, value: Amount) -> Option<Amount> {
-  if value > Amount::MAX_MONEY {
-    return None;
-  }
   total
     .checked_add(value)
     .filter(|&sum| sum <= Amount::MAX_MONEY)

@@ -259,16 +259,10 @@ pub(crate) fn create_proof_psbt(
 
   let mut total = Amount::ZERO;
   for (index, input) in proof_inputs.iter().enumerate() {
-    if input.prevout.value > Amount::MAX_MONEY {
-      return Err(Error::InvalidProofInput {
-        index,
-        reason: "prevout value exceeds MAX_MONEY".into(),
-      });
-    }
     total =
       checked_add_money(total, input.prevout.value).ok_or_else(|| Error::InvalidProofInput {
         index,
-        reason: "total proven value exceeds MAX_MONEY".into(),
+        reason: "proven value exceeds MAX_MONEY".into(),
       })?;
     set_proof_input_utxo(&mut psbt.inputs[index + 1], input, index)?;
   }
@@ -452,31 +446,67 @@ where
   Ok(Some((payload, bytes)))
 }
 
-/// Strips the variant prefix, rejecting a signature encoded for a different variant.
-/// An unprefixed signature is returned unchanged.
+/// Variant detected from an explicit BIP-322 prefix or Base64 PSBT magic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrefixedVariant {
+  Simple,
+  Full,
+  ProofOfFunds,
+}
+
+impl PrefixedVariant {
+  pub(crate) const fn prefix(self) -> &'static str {
+    match self {
+      Self::Simple => SIMPLE_SIGNATURE_PREFIX,
+      Self::Full => FULL_SIGNATURE_PREFIX,
+      Self::ProofOfFunds => POF_SIGNATURE_PREFIX,
+    }
+  }
+
+  pub(crate) const fn into_variant(self) -> Variant {
+    match self {
+      Self::Simple => Variant::Simple,
+      Self::Full => Variant::Full,
+      Self::ProofOfFunds => Variant::ProofOfFunds,
+    }
+  }
+}
+
+/// Splits a BIP-322 variant prefix (`smp`, `ful`, or `pof`) when `signature` is
+/// not Base64-aligned (`len % 4 != 0`).
 ///
 /// Standard padded Base64 always has `len % 4 == 0`, whereas a prefixed
 /// BIP-322 signature (`smp`/`ful`/`pof` + padded Base64) has `len % 4 == 3`.
 /// Ignoring prefixes when `signature.len() % 4 == 0` prevents valid unprefixed
 /// Base64 payloads that happen to start with `"smp"`, `"ful"`, or `"pof"` from
 /// being misclassified as prefixed.
-pub(crate) fn strip_variant_prefix(signature: &str, expected: ExpectedPrefix) -> Result<&str> {
-  if signature.len() % 4 != 0 {
-    for (prefix, variant) in [
-      (SIMPLE_SIGNATURE_PREFIX, Variant::Simple),
-      (FULL_SIGNATURE_PREFIX, Variant::Full),
-      (POF_SIGNATURE_PREFIX, Variant::ProofOfFunds),
-    ] {
-      if let Some(rest) = signature.strip_prefix(prefix) {
-        if Some(prefix) != expected.prefix() {
-          return Err(Error::SignatureVariantMismatch {
-            expected: expected.name().into(),
-            found: variant.as_str().into(),
-          });
-        }
-        return Ok(rest);
-      }
+pub(crate) fn split_variant_prefix(signature: &str) -> Option<(PrefixedVariant, &str)> {
+  if signature.len() % 4 == 0 {
+    return None;
+  }
+  for variant in [
+    PrefixedVariant::Simple,
+    PrefixedVariant::Full,
+    PrefixedVariant::ProofOfFunds,
+  ] {
+    if let Some(rest) = signature.strip_prefix(variant.prefix()) {
+      return Some((variant, rest));
     }
+  }
+  None
+}
+
+/// Strips the variant prefix, rejecting a signature encoded for a different variant.
+/// An unprefixed signature is returned unchanged.
+pub(crate) fn strip_variant_prefix(signature: &str, expected: ExpectedPrefix) -> Result<&str> {
+  if let Some((variant, rest)) = split_variant_prefix(signature) {
+    if Some(variant.prefix()) != expected.prefix() {
+      return Err(Error::SignatureVariantMismatch {
+        expected: expected.name().into(),
+        found: variant.into_variant().as_str().into(),
+      });
+    }
+    return Ok(rest);
   }
 
   Ok(signature)

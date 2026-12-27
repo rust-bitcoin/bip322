@@ -103,6 +103,10 @@ fn p2sh_simple_upgrade_rejects_non_matching_and_non_p2sh_inputs() {
     compat::upgrade_p2sh_simple_to_full(&segwit, "hello", XVERSE_P2SH_SIMPLE_WITNESS,),
     Err(Error::UnsupportedAddress { .. })
   ));
+  assert!(matches!(
+    compat::upgrade_p2sh_simple_witness_to_full(&segwit, "hello", &Witness::new()),
+    Err(Error::UnsupportedAddress { .. })
+  ));
 
   // Empty / non-2-item witness is rejected.
   assert!(matches!(
