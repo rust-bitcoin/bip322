@@ -203,46 +203,35 @@ impl<'a> Spend<'a> {
     }
   }
 
-  /// Estimates uncached sighash work for this input as
-  /// `(legacy_sighashes, interpreter_sighashes)`, used to bound worst-case CPU
-  /// before running script verification.
-  pub(crate) fn sighash_work_estimate(&self) -> (usize, usize) {
+  /// Estimated legacy sighash count for a dedicated legacy template spend
+  /// (`P2pkh` or `P2sh` multisig). Returns `0` for SegWit and non-template
+  /// spends so uncommitted tapscripts never affect the pre-loop template cap.
+  pub(crate) fn legacy_template_sighashes(&self) -> usize {
     match &self.kind {
-      SpendKind::P2pkh(_) => (1, 0),
-      SpendKind::P2sh { redeem, .. } => {
-        if redeem.multisig().is_some() {
-          (1, 0)
-        } else {
-          let ops = script_sigops(redeem.script(), true).max(1);
-          (ops, ops)
-        }
-      }
-      SpendKind::Bare => {
-        let ops = script_sigops(&self.prevout().script_pubkey, true).max(1);
-        (ops, ops)
-      }
-      SpendKind::P2wsh(witness_script) => {
-        if witness_script.multisig().is_some() {
-          (0, 0)
-        } else {
-          (0, script_sigops(witness_script.script(), true).max(1))
-        }
-      }
+      SpendKind::P2pkh(_) => 1,
+      SpendKind::P2sh { redeem, .. } if redeem.multisig().is_some() => 1,
+      _ => 0,
+    }
+  }
+
+  /// Estimated signature-checking operations the miniscript fallback
+  /// interpreter would execute for this non-template spend. Called only after
+  /// static checks and Taproot leaf commitment have succeeded.
+  pub(crate) fn interpreter_sigops(&self) -> usize {
+    match &self.kind {
+      SpendKind::P2sh { redeem, .. } => script_sigops(redeem.script(), true).max(1),
+      SpendKind::Bare => script_sigops(&self.prevout().script_pubkey, true).max(1),
+      SpendKind::P2wsh(witness_script) => script_sigops(witness_script.script(), true).max(1),
       SpendKind::P2tr {
-        annex: None,
         path: TaprootPath::Script(leaf),
         ..
-      } => {
-        let Some(script) = leaf.claimed_tapscript() else {
-          return (0, 0);
-        };
-        if script.is_empty() || single_key_tapscript_push(script).is_some() {
-          (0, 0)
-        } else {
-          (0, tapscript_sigops(script).max(1))
-        }
-      }
-      SpendKind::P2wpkh(_) | SpendKind::P2tr { .. } | SpendKind::UnknownWitness => (0, 0),
+      } => leaf
+        .claimed_tapscript()
+        .map_or(1, |script| tapscript_sigops(script).max(1)),
+      SpendKind::P2pkh(_)
+      | SpendKind::P2wpkh(_)
+      | SpendKind::P2tr { .. }
+      | SpendKind::UnknownWitness => 0,
     }
   }
 

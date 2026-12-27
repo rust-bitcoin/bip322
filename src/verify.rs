@@ -832,9 +832,7 @@ fn verify_witness_owned(
   witness: Witness,
   allow_interpreter: bool,
 ) -> Verification {
-  if let Err(error) = require_simple_format(address) {
-    return Verification::Invalid(error);
-  }
+  debug_assert!(require_simple_format(address).is_ok());
 
   let to_spend = create_to_spend(address, &message);
   let to_sign = create_to_sign_tx(&to_spend, ScriptBuf::new(), witness, LockParams::default())
@@ -1109,17 +1107,26 @@ fn verify_spends(to_sign: &Transaction, spends: &[Spend], allow_interpreter: boo
     return Verification::Invalid(Error::CodeSeparator);
   }
 
-  // Bound uncached legacy/interpreter sighash work and interpreter sigop counts
-  // before running per-input cryptographic verification, preventing quadratic
-  // CPU exhaustion on PoFs and large single-input tapscripts.
-  if exceeds_verification_budget(to_sign, spends, allow_interpreter) {
+  // Bound uncached legacy template sighash work before verifying inputs.
+  // Non-template interpreter budgets are enforced inside `verify_input` after
+  // Taproot commitments and static checks so an over-budget non-template input
+  // can never mask an invalid template signature or uncommitted tapscript.
+  let base_size = to_sign.base_size();
+  if exceeds_legacy_template_budget(base_size, spends) {
     return Verification::Inconclusive;
   }
 
   let mut sighash_cache = SighashCache::new(to_sign);
+  let mut interpreter_budget = InterpreterBudget::new(allow_interpreter);
   let mut inconclusive = false;
   for spend in spends {
-    match verify_input(spend, &mut sighash_cache, allow_interpreter) {
+    match verify_input(
+      spend,
+      &mut sighash_cache,
+      base_size,
+      allow_interpreter,
+      &mut interpreter_budget,
+    ) {
       Ok(InputVerification::Valid) => {}
       Ok(InputVerification::Inconclusive) => inconclusive = true,
       Err(error) => return Verification::Invalid(error),
@@ -1154,42 +1161,62 @@ fn psbt_total_witness_items(psbt: &Psbt) -> usize {
   total
 }
 
-/// Returns `true` when the transaction's estimated uncached sighash work or
-/// interpreter sigop count exceeds local CPU budgets.
-fn exceeds_verification_budget(
-  to_sign: &Transaction,
-  spends: &[Spend],
-  allow_interpreter: bool,
-) -> bool {
-  let base_size = to_sign.base_size();
+/// Returns `true` when dedicated legacy template spends (`P2pkh` and `P2sh`
+/// multisig) exceed the local uncached legacy sighash byte budget.
+fn exceeds_legacy_template_budget(base_size: usize, spends: &[Spend]) -> bool {
   let mut legacy_bytes: usize = 0;
-  let mut interpreter_bytes: usize = 0;
-  let mut interpreter_ops_total: usize = 0;
   for spend in spends {
-    let (legacy_ops, interpreter_ops) = spend.sighash_work_estimate();
-    if allow_interpreter || interpreter_ops == 0 {
-      legacy_bytes = legacy_bytes.saturating_add(legacy_ops.saturating_mul(base_size));
-    }
-    if allow_interpreter {
-      interpreter_ops_total = interpreter_ops_total.saturating_add(interpreter_ops);
-      interpreter_bytes =
-        interpreter_bytes.saturating_add(interpreter_ops.saturating_mul(base_size));
-    }
-    if legacy_bytes > MAX_LEGACY_SIGHASH_BYTES
-      || interpreter_bytes > MAX_INTERPRETER_SIGHASH_BYTES
-      || interpreter_ops_total > MAX_INTERPRETER_SIGOPS
-    {
+    let legacy_ops = spend.legacy_template_sighashes();
+    legacy_bytes = legacy_bytes.saturating_add(legacy_ops.saturating_mul(base_size));
+    if legacy_bytes > MAX_LEGACY_SIGHASH_BYTES {
       return true;
     }
   }
   false
 }
 
+/// Running CPU budget for the miniscript fallback interpreter across all
+/// inputs of a transaction.
+struct InterpreterBudget {
+  remaining_sigops: usize,
+  remaining_sighash_bytes: usize,
+}
+
+impl InterpreterBudget {
+  fn new(allow_interpreter: bool) -> Self {
+    if allow_interpreter {
+      Self {
+        remaining_sigops: MAX_INTERPRETER_SIGOPS,
+        remaining_sighash_bytes: MAX_INTERPRETER_SIGHASH_BYTES,
+      }
+    } else {
+      Self {
+        remaining_sigops: 0,
+        remaining_sighash_bytes: 0,
+      }
+    }
+  }
+
+  fn try_consume(&mut self, sigops: usize, base_size: usize) -> bool {
+    let Some(sighash_bytes) = sigops.checked_mul(base_size) else {
+      return false;
+    };
+    if sigops > self.remaining_sigops || sighash_bytes > self.remaining_sighash_bytes {
+      return false;
+    }
+    self.remaining_sigops -= sigops;
+    self.remaining_sighash_bytes -= sighash_bytes;
+    true
+  }
+}
+
 /// Verifies input.
 fn verify_input(
   spend: &Spend,
   sighash_cache: &mut SighashCache<&Transaction>,
+  base_size: usize,
   allow_interpreter: bool,
+  interpreter_budget: &mut InterpreterBudget,
 ) -> Result<InputVerification> {
   if spend.has_naked_zero_timelock() {
     return Err(Error::ScriptNotSatisfied);
@@ -1229,7 +1256,9 @@ fn verify_input(
 
   match verification {
     Some(verification) => Ok(verification),
-    None if allow_interpreter => verify_with_interpreter(spend),
+    None if interpreter_budget.try_consume(spend.interpreter_sigops(), base_size) => {
+      verify_with_interpreter(spend)
+    }
     None => Ok(InputVerification::Inconclusive),
   }
 }

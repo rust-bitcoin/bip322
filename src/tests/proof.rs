@@ -1739,6 +1739,27 @@ fn verifier_allow_interpreter_false_skips_miniscript_while_keeping_templates() {
     .verify(&p2tr_addr, "foo", &annexed_full)
     .is_inconclusive());
 
+  // Proof of Funds with a non-template P2WSH proof input carrying an invalid
+  // signature: default Verifier -> Invalid via interpreter,
+  // allow_interpreter(false) -> Inconclusive.
+  let (pof_addr, mut pof_psbt) = pof_with_p2wpkh_challenge(&[pof_p2tr_proof_input()]);
+  pof_psbt.inputs[1]
+    .witness_utxo
+    .as_mut()
+    .unwrap()
+    .script_pubkey = ScriptBuf::new_p2wsh(&pk_script.wscript_hash());
+  pof_psbt.inputs[1].final_script_witness = Some(Witness::from_slice(&[
+    bad_sig.as_slice(),
+    pk_script.as_bytes(),
+  ]));
+  let pof_str = Proof::ProofOfFunds(pof_psbt).to_string();
+  assert!(with_interp
+    .verify(&pof_addr, POF_P2TR_MESSAGE, &pof_str)
+    .is_invalid());
+  assert!(no_interp
+    .verify(&pof_addr, POF_P2TR_MESSAGE, &pof_str)
+    .is_inconclusive());
+
   // Standard templates still verify normally when allow_interpreter(false).
   let segwit = addr(SEGWIT_ADDRESS);
   let valid_simple = sign_simple(&segwit, "ok", &[key], None)

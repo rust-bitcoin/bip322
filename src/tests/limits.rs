@@ -867,11 +867,11 @@ fn pof_sighash_effort_budget_bounds_bare_interpreter_dos_and_allows_p2pkh() {
   let key = PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap();
   let pubkey = key.public_key(&secp);
 
-  // SEC-1: Multi-input Bare script with a chain of CHECKSIG opcodes triggers
-  // the deterministic interpreter sighash budget before script execution,
-  // returning Inconclusive on both typed and encoded verifiers.
+  // SEC-1: Multi-input Bare script with a chain of CHECKSIG opcodes exceeding
+  // the interpreter budget returns Inconclusive on both typed and encoded
+  // verifiers without running expensive legacy sighash verification.
   let mut bare_builder = ScriptBuf::builder();
-  for _ in 0..19 {
+  for _ in 0..MAX_INTERPRETER_SIGOPS {
     bare_builder = bare_builder
       .push_key(&pubkey)
       .push_opcode(opcodes::all::OP_CHECKSIGVERIFY);
@@ -943,6 +943,22 @@ fn pof_sighash_effort_budget_bounds_bare_interpreter_dos_and_allows_p2pkh() {
     verify_pof(&address, "sec1", &encoded),
     Verification::Inconclusive
   ));
+
+  // Error precedence: an invalid challenge signature on input 0 must still
+  // return Invalid even when later non-template inputs exceed the interpreter
+  // budget.
+  let mut bad_challenge = psbt.clone();
+  let corrupted = bad_challenge.inputs[0]
+    .final_script_witness
+    .clone()
+    .unwrap();
+  let mut bad_sig = corrupted[0].to_vec();
+  bad_sig[10] ^= 0x01;
+  let pub_bytes = corrupted[1].to_vec();
+  bad_challenge.inputs[0].final_script_witness = Some(Witness::from_slice(&[bad_sig, pub_bytes]));
+  let bad_encoded = Proof::ProofOfFunds(bad_challenge.clone()).to_string();
+  assert!(verify_psbt(&address, "sec1", &bad_challenge).is_invalid());
+  assert!(verify_pof(&address, "sec1", &bad_encoded).is_invalid());
 
   // Control: a 100-input P2PKH template PoF stays well within the legacy
   // sighash budget and verifies as Valid.
@@ -1234,6 +1250,29 @@ fn tapscript_interpreter_is_bounded_by_sigop_count_and_script_size() {
   let keypair = Keypair::from_secret_key(&secp, &key.inner);
   let (xonly, _) = XOnlyPublicKey::from_keypair(&keypair);
 
+  // Positive control: a small 2-sigop multi_a tapscript (within
+  // MAX_INTERPRETER_SIGOPS and MAX_INTERPRETER_SCRIPT_SIZE) with bogus
+  // signatures actually runs miniscript::Interpreter and returns Invalid.
+  let small_multi_a = ScriptBuf::builder()
+    .push_x_only_key(&xonly)
+    .push_opcode(opcodes::all::OP_CHECKSIG)
+    .push_x_only_key(&xonly)
+    .push_opcode(opcodes::all::OP_CHECKSIGADD)
+    .push_int(2)
+    .push_opcode(opcodes::all::OP_NUMEQUAL)
+    .into_script();
+  let (small_addr, mut small_tx, _, small_cb) =
+    p2tr_script_path_spend(&small_multi_a, &key, TapSighashType::Default);
+  let small_witness = Witness::from_slice(&[
+    vec![0u8; 64],
+    vec![0u8; 64],
+    small_multi_a.as_bytes().to_vec(),
+    small_cb,
+  ]);
+  small_tx.input[0].witness = small_witness.clone();
+  assert!(verify_witness(&small_addr, "foo", &small_witness).is_invalid());
+  assert!(verify_transaction(&small_addr, "foo", &small_tx).is_invalid());
+
   // 1-input P2TR multi_a tapscript exceeding MAX_INTERPRETER_SIGOPS (65
   // sigops, tiny 60-byte base_size) returns Inconclusive without verifying
   // signatures — even when supplied with invalid/empty signatures that
@@ -1264,11 +1303,27 @@ fn tapscript_interpreter_is_bounded_by_sigop_count_and_script_size() {
   assert!(verify_simple(
     &multi_addr,
     "foo",
-    &Proof::Simple(multi_witness).to_string()
+    &Proof::Simple(multi_witness.clone()).to_string()
   )
   .is_inconclusive());
   assert!(verify_transaction(&multi_addr, "foo", &multi_tx).is_inconclusive());
   assert!(verify_full(&multi_addr, "foo", &Proof::Full(multi_tx).to_string()).is_inconclusive());
+
+  // Uncommitted control block on the exact same 65-sigop tapscript must fail
+  // Taproot commitment as Invalid(ScriptNotSatisfied), NEVER Inconclusive.
+  let other_p2tr = addr(TAPROOT_ADDRESS);
+  assert!(matches!(
+    verify_witness(&other_p2tr, "foo", &multi_witness),
+    Verification::Invalid(Error::ScriptNotSatisfied)
+  ));
+  assert!(matches!(
+    verify_simple(
+      &other_p2tr,
+      "foo",
+      &Proof::Simple(multi_witness).to_string()
+    ),
+    Verification::Invalid(Error::ScriptNotSatisfied)
+  ));
 
   // Large tapscript (> MAX_INTERPRETER_SCRIPT_SIZE = 10_000 bytes) with a
   // single bad signature skips Interpreter::from_txdata and returns
