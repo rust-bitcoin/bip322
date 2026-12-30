@@ -1,6 +1,44 @@
 Changelog
 =========
 
+[0.0.13](https://github.com/rust-bitcoin/bip322/releases/tag/0.0.13) - 2026-12-30
+---------------------------------------------------------------------------------
+
+### Added
+- Further hardening and ergonomics improvements (#104)
+- Refine compat ergonomics (#103)
+- Simplify API, unified verification, and wallet compat module (#102)
+- Add fuzz harness (#101)
+- Add bitcoinkernel differential tests and fix interpreter edge cases (#100)
+- Harden verification with cargo-mutants (#99)
+- Align verification with BIP-322 v2.2.0 and vendor official test vectors (#97)
+- Add optional rand feature for Taproot Schnorr aux_rand (#96)
+- Derive PartialEq and Eq for LockParams (#95)
+- Harden public api (#93)
+- Harden PSBT role bounds and finalizer interoperability (#94)
+- Harden encoded limits (#92)
+- Return inconclusive from the interpreter fallback (#91)
+- Document network policy (#90)
+- Add multisig PSBT and proof-of-funds examples (#87)
+- Harden, modularize, and make spec compliant (#89)
+- Add all official test vectors, document edges (#85)
+- Add Verification enum (#84)
+- Verify arbitrary witness scripts and script-path spends (#77)
+- Add PSBT creator, signer and finalizer roles for BIP-322 (#75)
+
+### Changed
+- **Breaking:** `verify_*` return `Verification` instead of `Result`
+- **Breaking:** `verify_*` take encoded strings; use `verify_witness`, `verify_transaction`, `verify_psbt` or `verify_legacy_signature` for decoded types
+- **Breaking:** `sign_*` return `Proof`; call `.to_string()` for the encoded signature
+- **Breaking:** `sign_full` and `sign_pof` no longer take `locks`; use `sign_full_with_options` or `sign_pof_with_options`
+- **Breaking:** Remove the `*_encoded` and `create_message_signature_*` functions
+- **Breaking:** `create_to_spend` returns `Transaction` instead of `Result`
+- **Breaking:** The simple format rejects P2SH addresses; see `compat`
+
+### Misc
+- Remove sha2 dependency (#98)
+- Update CI tooling (#88)
+
 [0.0.12](https://github.com/rust-bitcoin/bip322/releases/tag/0.0.12) - 2026-08-31
 ---------------------------------------------------------------------------------
 
