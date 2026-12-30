@@ -55,7 +55,8 @@ fn proof_roundtrips_all_variants_prefixed_and_unprefixed() {
     .unwrap(),
   )
   .unwrap();
-  let pof_proof = Proof::ProofOfFunds(pof_psbt);
+  let pof_proof = Proof::ProofOfFunds(pof_psbt.clone());
+  assert_eq!(Proof::from(pof_psbt), pof_proof);
   assert_eq!(pof_proof.variant(), Variant::ProofOfFunds);
   assert_eq!(pof_proof.variant().prefix(), Some("pof"));
   assert!(pof_proof.to_string().starts_with("pof"));
@@ -176,8 +177,28 @@ fn proof_from_base64_rejects_wrong_prefix_and_trailing_bytes() {
     Err(Error::EncodedSignatureTooLong { .. })
   ));
   assert!(matches!(
+    Proof::from_base64("not-base64!!!"),
+    Err(Error::SignatureDecode { .. })
+  ));
+  assert!(matches!(
+    Proof::from_base64_for_variant("not-base64!!!", Variant::Simple),
+    Err(Error::SignatureDecode { .. })
+  ));
+  assert!(matches!(
+    Proof::from_base64_for_variant("not-base64!!!", Variant::Full),
+    Err(Error::TransactionBase64Decode { .. })
+  ));
+  assert!(matches!(
+    Proof::from_base64_for_variant("not-base64!!!", Variant::ProofOfFunds),
+    Err(Error::TransactionBase64Decode { .. })
+  ));
+  assert!(matches!(
     Proof::from_base64_for_variant("not-base64!!!", Variant::Legacy),
     Err(Error::SignatureDecode { .. })
+  ));
+  assert!(matches!(
+    verify_full(&addr(SEGWIT_ADDRESS), "hello", "not-base64!!!"),
+    Verification::Invalid(Error::TransactionBase64Decode { .. })
   ));
 
   // Parse unprefixed simple and verify trailing garbage is rejected.
@@ -393,12 +414,35 @@ fn verify_detects_variants_and_rejects_cross_format_confusion() {
 
 #[test]
 fn verify_preserves_inconclusive_for_unknown_and_over_limit() {
-  let unknown_segwit = "bc1zw508d6qejxtdg4y5r3zarvaryvaxxpcs";
-  let (variant, verdict) = verify(&addr(unknown_segwit), "hello", "AQEA");
+  // Non-P2TR v1 / v2+ addresses are rejected for Simple (BIP-322 restricts
+  // Simple to P2WPKH, P2WSH, P2TR) and Inconclusive for Full.
+  let unknown_segwit = addr("bc1zw508d6qejxtdg4y5r3zarvaryvaxxpcs");
+  let (variant, verdict) = verify(&unknown_segwit, "hello", "AQEA");
   assert_eq!(variant, Variant::Simple);
+  assert!(
+    matches!(
+      verdict,
+      Verification::Invalid(Error::SimpleFormatUnsupported { .. })
+    ),
+    "got {verdict:?}"
+  );
+
+  let mut v1_tx = create_to_sign(
+    &create_to_spend(&unknown_segwit, "hello"),
+    None,
+    LockParams::default(),
+  )
+  .unwrap()
+  .unsigned_tx;
+  v1_tx.input[0].witness = Witness::from_slice(&[vec![1]]);
+  let v1_full = Proof::Full(v1_tx).to_string();
+  let (variant, verdict) = verify(&unknown_segwit, "hello", &v1_full);
+  assert_eq!(variant, Variant::Full);
   assert!(verdict.is_inconclusive(), "got {verdict:?}");
 
-  // A witness exceeding MAX_WITNESS_ITEMS: Invalid on v0, Inconclusive on v1+.
+  // A witness exceeding MAX_WITNESS_ITEMS: Invalid on v0 (stack limit) and
+  // rejected as SimpleFormatUnsupported on v2, while Proof::from_base64 parses
+  // and matches verify() parity.
   let items = vec![Vec::new(); MAX_WITNESS_ITEMS + 1];
   let big_witness = Witness::from_slice(&items);
   let b64 = general_purpose::STANDARD.encode(bitcoin::consensus::serialize(&big_witness));
@@ -411,21 +455,22 @@ fn verify_preserves_inconclusive_for_unknown_and_over_limit() {
     "v0 over-limit must be Invalid: {verdict:?}"
   );
 
-  // Construct a v2 witness address for upgradeable rules.
   let program = bitcoin::WitnessProgram::new(bitcoin::WitnessVersion::V2, &[0u8; 32]).unwrap();
   let v2_addr = Address::from_witness_program(program, bitcoin::Network::Bitcoin);
   let (variant, verdict) = verify(&v2_addr, "msg", &b64);
   assert_eq!(variant, Variant::Simple);
   assert!(
-    verdict.is_inconclusive(),
-    "v2 over-limit must be Inconclusive: {verdict:?}"
+    matches!(
+      verdict,
+      Verification::Invalid(Error::SimpleFormatUnsupported { .. })
+    ),
+    "v2 simple must be Invalid: {verdict:?}"
   );
 
-  // Address-free Proof parsing cannot apply address-specific limits and reports ResourceLimit.
-  assert!(matches!(
-    Proof::from_base64(&b64),
-    Err(Error::ResourceLimit)
-  ));
+  let parsed = Proof::from_base64(&b64).unwrap();
+  assert_eq!(parsed.variant(), Variant::Simple);
+  assert!(parsed.verify(&v0, "msg").is_invalid());
+  assert!(parsed.verify(&v2_addr, "msg").is_invalid());
 }
 
 #[test]
@@ -928,8 +973,9 @@ fn verify_handles_unprefixed_oversized_pof_over_limit_tx_and_bip137_flags() {
     Err(Error::ResourceLimit)
   ));
 
-  // Unprefixed transaction with > MAX_WITNESS_ITEMS witness items is classified
-  // without materializing the witness: Invalid on v0, Inconclusive on v2.
+  // Unprefixed transaction with > MAX_WITNESS_ITEMS witness items runs Basic
+  // validation before returning Inconclusive: wrong prevout -> Invalid even on
+  // v2, matching v2 to_spend -> Inconclusive.
   let mut over_limit_tx =
     Transaction::try_from(sign_full(&segwit, "m", &[pk(WIF_PRIVATE_KEY)], None).unwrap()).unwrap();
   over_limit_tx.input[0].witness = Witness::from_slice(&vec![Vec::new(); MAX_WITNESS_ITEMS + 1]);
@@ -939,13 +985,22 @@ fn verify_handles_unprefixed_oversized_pof_over_limit_tx_and_bip137_flags() {
   assert_eq!(v0_variant, Variant::Full);
   assert!(v0_verdict.is_invalid(), "got {v0_verdict:?}");
 
-  let (v2_variant, v2_verdict) = verify(&v2_addr, "m", &over_limit_tx_b64);
+  // Wrong to_spend for v2_addr -> Invalid (Basic validation runs before upgradeable rules).
+  let (v2_variant, v2_wrong_verdict) = verify(&v2_addr, "m", &over_limit_tx_b64);
+  assert_eq!(v2_variant, Variant::Full);
+  assert!(v2_wrong_verdict.is_invalid(), "got {v2_wrong_verdict:?}");
+
+  // Matching to_spend for v2_addr -> Inconclusive (unknown witness version).
+  let mut v2_tx = create_to_sign(&create_to_spend(&v2_addr, "m"), None, LockParams::default())
+    .unwrap()
+    .unsigned_tx;
+  v2_tx.input[0].witness = Witness::from_slice(&vec![Vec::new(); MAX_WITNESS_ITEMS + 1]);
+  let v2_tx_b64 = general_purpose::STANDARD.encode(bitcoin::consensus::serialize(&v2_tx));
+  let (v2_variant, v2_verdict) = verify(&v2_addr, "m", &v2_tx_b64);
   assert_eq!(v2_variant, Variant::Full);
   assert!(v2_verdict.is_inconclusive(), "got {v2_verdict:?}");
-  assert!(matches!(
-    Proof::from_base64(&over_limit_tx_b64),
-    Err(Error::ResourceLimit)
-  ));
+  let parsed = Proof::from_base64(&v2_tx_b64).unwrap();
+  assert!(parsed.verify(&v2_addr, "m").is_inconclusive());
 
   // Strict verify() classifies 65-byte BIP-137 SegWit flags (35..=42) as
   // Variant::Legacy and rejects them with InvalidRecoveryFlag.
@@ -1214,6 +1269,23 @@ fn proof_claimed_utxos_resolves_segwit_legacy_and_inherited_non_witness_utxos() 
     witness_script: None,
   };
 
+  // Minimum 2-input PoF (challenge + 1 proven UTXO) succeeds in claimed_utxos.
+  let two_input_pof = sign_pof(
+    &addr(POF_P2TR_ADDRESS),
+    POF_P2TR_MESSAGE,
+    &[pk(POF_P2TR_CHALLENGE_KEY)],
+    None,
+    std::slice::from_ref(&segwit_input),
+  )
+  .unwrap();
+  assert_eq!(
+    two_input_pof.claimed_utxos().unwrap(),
+    vec![ClaimedUtxo {
+      outpoint: segwit_input.outpoint,
+      prevout: segwit_input.prevout.clone(),
+    }]
+  );
+
   let proof = sign_pof(
     &addr(POF_P2TR_ADDRESS),
     POF_P2TR_MESSAGE,
@@ -1327,4 +1399,510 @@ fn proof_claimed_utxos_resolves_segwit_legacy_and_inherited_non_witness_utxos() 
   assert_eq!(simple_report.variant, Variant::Simple);
   assert_valid(simple_report.verification);
   assert!(simple_report.claimed_utxos.is_empty());
+}
+
+#[test]
+fn lock_params_verification_and_verify_report_timelock_helpers() {
+  // Default (0, 0) is both zero and unconstrained.
+  let zero = LockParams::default();
+  assert!(zero.is_zero());
+  assert!(zero.is_unconstrained());
+
+  // BIP-68 disabled sequences (Sequence::MAX, ENABLE_LOCKTIME_NO_RBF) with
+  // lock_time == 0 are unconstrained (not zero).
+  for seq in [
+    Sequence::MAX,
+    Sequence::ENABLE_LOCKTIME_NO_RBF,
+    Sequence::ENABLE_RBF_NO_LOCKTIME,
+    Sequence(0x0040_0000), // time-based flag set, 0 seconds
+  ] {
+    let locks = LockParams {
+      lock_time: LockTime::ZERO,
+      sequence: seq,
+    };
+    assert!(!locks.is_zero(), "{seq:?}");
+    assert!(locks.is_unconstrained(), "{seq:?} should be unconstrained");
+  }
+
+  // Active absolute or relative timelocks are neither zero nor unconstrained.
+  for locks in [
+    LockParams {
+      lock_time: LockTime::from_height(800_000).unwrap(),
+      sequence: Sequence::ZERO,
+    },
+    LockParams {
+      lock_time: LockTime::from_height(800_000).unwrap(),
+      sequence: Sequence::MAX,
+    },
+    LockParams {
+      lock_time: LockTime::ZERO,
+      sequence: Sequence(1),
+    },
+    LockParams {
+      lock_time: LockTime::ZERO,
+      sequence: Sequence(0x0040_0001),
+    },
+  ] {
+    assert!(!locks.is_zero(), "{locks:?}");
+    assert!(!locks.is_unconstrained(), "{locks:?} should be timelocked");
+  }
+
+  let valid_unconstrained = Verification::valid();
+  assert!(valid_unconstrained.is_valid());
+  assert!(valid_unconstrained.is_valid_unconstrained());
+  assert!(valid_unconstrained.into_unconstrained_result().is_ok());
+
+  let valid_timelocked = Verification::Valid {
+    time: LockTime::from_height(850_000).unwrap(),
+    age: Sequence(144),
+  };
+  assert!(valid_timelocked.is_valid());
+  assert!(!valid_timelocked.is_valid_unconstrained());
+  assert!(matches!(
+    valid_timelocked.into_unconstrained_result(),
+    Err(VerifyError::Invalid {
+      source: Error::Timelocked {
+        lock_time,
+        sequence: Sequence(144),
+      }
+    }) if lock_time == LockTime::from_height(850_000).unwrap()
+  ));
+
+  assert!(!Verification::Inconclusive.is_valid_unconstrained());
+  assert!(matches!(
+    Verification::Inconclusive.into_unconstrained_result(),
+    Err(VerifyError::Inconclusive)
+  ));
+
+  // VerifyReport forwarding helpers.
+  let segwit = addr(SEGWIT_ADDRESS);
+  let key = pk(WIF_PRIVATE_KEY);
+  let simple = sign_simple(&segwit, "hello", &[key], None)
+    .unwrap()
+    .to_string();
+  let report = verify_detailed(&segwit, "hello", &simple);
+  assert!(report.is_valid());
+  assert!(report.is_valid_unconstrained());
+  assert!(!report.is_inconclusive());
+  assert!(!report.is_invalid());
+  assert!(report.lock_params().unwrap().is_zero());
+  assert!(report.error().is_none());
+  assert!(report.into_unconstrained_result().is_ok());
+
+  let bad_report = verify_detailed(&segwit, "wrong", &simple);
+  assert!(!bad_report.is_valid());
+  assert!(!bad_report.is_valid_unconstrained());
+  assert!(!bad_report.is_inconclusive());
+  assert!(bad_report.is_invalid());
+  assert_eq!(bad_report.lock_params(), None);
+  assert!(bad_report.error().is_some());
+  assert!(matches!(
+    bad_report.into_unconstrained_result(),
+    Err(VerifyError::Invalid { .. })
+  ));
+
+  let bad_report_res = verify_detailed(&segwit, "wrong", &simple);
+  assert!(matches!(
+    bad_report_res.into_result(),
+    Err(VerifyError::Invalid { .. })
+  ));
+
+  // Timelocked VerifyReport forwards non-default LockParams and rejects unconstrained checks.
+  let timelocks = LockParams {
+    lock_time: LockTime::from_height(850_000).unwrap(),
+    sequence: Sequence(144),
+  };
+  let timelocked_full = sign_full_with_options(
+    &segwit,
+    "locked-report",
+    &[key],
+    SignOptions::new().locks(timelocks),
+  )
+  .unwrap()
+  .to_string();
+  let locked_report = verify_detailed(&segwit, "locked-report", &timelocked_full);
+  assert!(locked_report.is_valid());
+  assert!(!locked_report.is_valid_unconstrained());
+  assert_eq!(locked_report.lock_params(), Some(timelocks));
+  assert!(matches!(
+    locked_report.into_unconstrained_result(),
+    Err(VerifyError::Invalid {
+      source: Error::Timelocked {
+        lock_time,
+        sequence: Sequence(144),
+      }
+    }) if lock_time == timelocks.lock_time
+  ));
+}
+
+#[test]
+fn verifier_policy_rejects_pof_pre_decode_enforces_timelocks_and_selective_compat() {
+  use crate::compat::DetectedVariant;
+
+  let segwit = addr(SEGWIT_ADDRESS);
+  let nested = addr(NESTED_SEGWIT_ADDRESS);
+  let key = pk(WIF_PRIVATE_KEY);
+  let nested_key = pk(NESTED_SEGWIT_WIF_PRIVATE_KEY);
+
+  // Pre-decode PoF opt-out: rejects both `pof` prefix (even with invalid/huge
+  // Base64) and unprefixed Base64 PSBT magic before decoding.
+  let auth = Verifier::new()
+    .allow_compat(true)
+    .allow_proof_of_funds(false)
+    .require_unconstrained(true);
+
+  for pof_payload in [
+    "pof!!!not-valid-base64!!!".to_owned(),
+    format!("pof{}", "A".repeat(MAX_POF_ENCODED_SIZE + 100)),
+    format!("{}AAAA", general_purpose::STANDARD.encode(b"psbt\xff\x00")),
+    sign_pof(
+      &addr(POF_P2TR_ADDRESS),
+      POF_P2TR_MESSAGE,
+      &[pk(POF_P2TR_CHALLENGE_KEY)],
+      None,
+      &[pof_p2tr_proof_input()],
+    )
+    .unwrap()
+    .to_string(),
+  ] {
+    let report = auth.verify(&segwit, "msg", &pof_payload);
+    assert_eq!(
+      report.variant,
+      DetectedVariant::Standard(Variant::ProofOfFunds)
+    );
+    assert!(matches!(
+      report.error(),
+      Some(Error::VariantNotAllowed {
+        variant: Variant::ProofOfFunds
+      })
+    ));
+    assert!(report.claimed_utxos.is_empty());
+  }
+
+  // Timelock enforcement on Full and PoF (and clearing claimed_utxos on timelocked PoF).
+  let timelocked_full = sign_full_with_options(
+    &segwit,
+    "locked",
+    &[key],
+    SignOptions::new().lock_time(LockTime::from_height(900_000).unwrap()),
+  )
+  .unwrap()
+  .to_string();
+  assert!(verify(&segwit, "locked", &timelocked_full).1.is_valid());
+  let locked_report = auth.verify(&segwit, "locked", &timelocked_full);
+  assert!(matches!(
+    locked_report.error(),
+    Some(Error::Timelocked { .. })
+  ));
+  assert!(locked_report.into_result().is_err());
+
+  let timelocked_pof = sign_pof_with_options(
+    &addr(POF_P2TR_ADDRESS),
+    POF_P2TR_MESSAGE,
+    &[pk(POF_P2TR_CHALLENGE_KEY)],
+    &[pof_p2tr_proof_input()],
+    SignOptions::new().sequence(Sequence(10)),
+  )
+  .unwrap()
+  .to_string();
+  let pof_locked_report = Verifier::new().require_unconstrained(true).verify(
+    &addr(POF_P2TR_ADDRESS),
+    POF_P2TR_MESSAGE,
+    &timelocked_pof,
+  );
+  assert!(matches!(
+    pof_locked_report.error(),
+    Some(Error::Timelocked {
+      sequence: Sequence(10),
+      ..
+    })
+  ));
+  assert!(pof_locked_report.claimed_utxos.is_empty());
+
+  // Sequence::MAX with LockTime::ZERO is accepted under require_unconstrained(true).
+  let seq_max_full = sign_full_with_options(
+    &segwit,
+    "seq-max",
+    &[key],
+    SignOptions::new().sequence(Sequence::MAX),
+  )
+  .unwrap()
+  .to_string();
+  let seq_max_report = auth.verify(&segwit, "seq-max", &seq_max_full);
+  assert!(seq_max_report.is_valid_unconstrained());
+  assert!(seq_max_report.into_result().is_ok());
+
+  // Selective compat flags: enable BIP-137 SegWit without Xverse P2shSimple,
+  // and vice versa.
+  let secp = Secp256k1::new();
+  let msg = Message::from_digest(signed_msg_hash_bytes("hi").to_byte_array());
+  let (recid, compact) = secp
+    .sign_ecdsa_recoverable(&msg, &nested_key.inner)
+    .serialize_compact();
+  let mut bip137_35 = [0u8; 65];
+  bip137_35[0] = 35 + u8::try_from(recid.to_i32()).unwrap();
+  bip137_35[1..].copy_from_slice(&compact);
+  let bip137_35_b64 = general_purpose::STANDARD.encode(bip137_35);
+
+  let p2sh_simple_sig = sign_full(&nested, "hi", &[nested_key], None)
+    .unwrap()
+    .as_transaction()
+    .unwrap()
+    .input[0]
+    .witness
+    .clone();
+  let p2sh_simple_b64 =
+    general_purpose::STANDARD.encode(bitcoin::consensus::serialize(&p2sh_simple_sig));
+
+  let only_bip137 = Verifier::new().allow_bip137_segwit(true);
+  assert!(only_bip137.verify(&nested, "hi", &bip137_35_b64).is_valid());
+  assert!(only_bip137
+    .verify(&nested, "hi", &p2sh_simple_b64)
+    .is_invalid());
+
+  let only_p2sh_simple = Verifier::new().allow_p2sh_simple(true);
+  assert!(only_p2sh_simple
+    .verify(&nested, "hi", &p2sh_simple_b64)
+    .is_valid());
+  assert!(only_p2sh_simple
+    .verify(&nested, "hi", &bip137_35_b64)
+    .is_invalid());
+
+  // Compat flags are gated by their parent variant family (`allow_simple` /
+  // `allow_legacy`).
+  assert!(matches!(
+    Verifier::new()
+      .allow_simple(false)
+      .allow_p2sh_simple(true)
+      .verify(&nested, "hi", &p2sh_simple_b64)
+      .error(),
+    Some(Error::VariantNotAllowed {
+      variant: Variant::Simple
+    })
+  ));
+  assert!(matches!(
+    Verifier::new()
+      .allow_legacy(false)
+      .allow_bip137_segwit(true)
+      .verify(&nested, "hi", &bip137_35_b64)
+      .error(),
+    Some(Error::VariantNotAllowed {
+      variant: Variant::Legacy
+    })
+  ));
+
+  // Disallowing Simple / Full / Legacy individually (both prefixed and unprefixed).
+  let simple_proof = sign_simple(&segwit, "m", &[key], None).unwrap();
+  let full_proof = sign_full(&segwit, "m", &[key], None).unwrap();
+  let legacy_addr = addr(LEGACY_ADDRESS);
+  let legacy_str = sign_legacy(&legacy_addr, "m", &key).unwrap().to_string();
+  for sig in [
+    simple_proof.to_string(),
+    simple_proof.to_unprefixed_base64(),
+  ] {
+    assert!(matches!(
+      Verifier::new()
+        .allow_simple(false)
+        .verify(&segwit, "m", &sig)
+        .error(),
+      Some(Error::VariantNotAllowed {
+        variant: Variant::Simple
+      })
+    ));
+  }
+  for sig in [full_proof.to_string(), full_proof.to_unprefixed_base64()] {
+    assert!(matches!(
+      Verifier::new()
+        .allow_full(false)
+        .verify(&segwit, "m", &sig)
+        .error(),
+      Some(Error::VariantNotAllowed {
+        variant: Variant::Full
+      })
+    ));
+  }
+  assert!(matches!(
+    Verifier::new()
+      .allow_legacy(false)
+      .verify(&legacy_addr, "m", &legacy_str)
+      .error(),
+    Some(Error::VariantNotAllowed {
+      variant: Variant::Legacy
+    })
+  ));
+
+  // Pre-decode policy bounds for restrictive verifiers:
+  // 1) PoF-only verifier rejects unprefixed invalid Base64 before decoding.
+  let pof_only = Verifier::new()
+    .allow_simple(false)
+    .allow_full(false)
+    .allow_legacy(false);
+  assert!(matches!(
+    pof_only.verify(&segwit, "m", "!!!not-base64!!!").error(),
+    Some(Error::VariantNotAllowed {
+      variant: Variant::Simple
+    })
+  ));
+  // 2) Legacy-only verifier accepts 88-char legacy signatures and rejects > MAX_LEGACY_ENCODED_SIZE
+  //    before Base64 decoding.
+  let legacy_only = Verifier::new()
+    .allow_simple(false)
+    .allow_full(false)
+    .allow_proof_of_funds(false);
+  assert_eq!(legacy_str.len(), MAX_LEGACY_ENCODED_SIZE);
+  assert!(legacy_only
+    .verify(&legacy_addr, "m", &legacy_str)
+    .is_valid());
+  let over_legacy_b64 = "!".repeat(MAX_LEGACY_ENCODED_SIZE + 1);
+  let over_legacy_report = legacy_only.verify(&legacy_addr, "m", &over_legacy_b64);
+  assert_eq!(
+    over_legacy_report.variant,
+    DetectedVariant::Standard(Variant::Legacy)
+  );
+  assert!(matches!(
+    over_legacy_report.error(),
+    Some(Error::EncodedSignatureTooLong {
+      length,
+      max: MAX_LEGACY_ENCODED_SIZE,
+    }) if *length == MAX_LEGACY_ENCODED_SIZE + 1
+  ));
+
+  assert_eq!(Verifier::default(), Verifier::new());
+
+  // Unprefixed Base64 witness with 166 items starts with "pof" (0xa6 0x87 0xc0...)
+  // and has len % 4 == 0: must NOT be misclassified as a `pof` prefix.
+  let mut w166 = Witness::new();
+  w166.push(vec![0xc0u8; 0x87]);
+  for _ in 1..166 {
+    w166.push::<&[u8]>(&[]);
+  }
+  let w166_b64 = general_purpose::STANDARD.encode(bitcoin::consensus::serialize(&w166));
+  assert!(w166_b64.starts_with(POF_SIGNATURE_PREFIX));
+  assert_eq!(w166_b64.len() % 4, 0);
+  let report = Verifier::new()
+    .allow_proof_of_funds(false)
+    .verify(&segwit, "m", &w166_b64);
+  assert_eq!(report.variant, DetectedVariant::Standard(Variant::Simple));
+  assert!(matches!(report.error(), Some(Error::InvalidWitness)));
+  // Also exercise strip_variant_prefix directly via verify_simple and Proof::from_base64_for_variant.
+  assert!(matches!(
+    verify_simple(&segwit, "m", &w166_b64),
+    Verification::Invalid(Error::InvalidWitness)
+  ));
+  assert!(Proof::from_base64_for_variant(&w166_b64, Variant::Simple).is_ok());
+}
+
+#[test]
+fn verifier_allow_interpreter_false_skips_miniscript_while_keeping_templates() {
+  let secp = Secp256k1::new();
+  let key = pk(WIF_PRIVATE_KEY);
+  let pubkey = key.public_key(&secp);
+
+  // Non-template P2WSH `<pk> OP_CHECKSIG` with an invalid signature:
+  // default Verifier runs miniscript::Interpreter and returns Invalid,
+  // while allow_interpreter(false) skips miniscript and returns Inconclusive
+  // across prefixed & unprefixed Simple and Full proofs.
+  let pk_script = ScriptBuf::builder()
+    .push_key(&pubkey)
+    .push_opcode(opcodes::all::OP_CHECKSIG)
+    .into_script();
+  let p2wsh_addr = Address::p2wsh(&pk_script, bitcoin::Network::Bitcoin);
+  let bad_sig = [0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x01, 0x01];
+  let bad_witness = Witness::from_slice(&[bad_sig.as_slice(), pk_script.as_bytes()]);
+  let bad_simple = Proof::Simple(bad_witness.clone());
+  let bad_full = Proof::Full(
+    create_to_sign_tx(
+      &create_to_spend(&p2wsh_addr, "no-interp"),
+      ScriptBuf::new(),
+      bad_witness,
+      LockParams::default(),
+    )
+    .unwrap(),
+  );
+
+  let with_interp = Verifier::new();
+  let no_interp = Verifier::new().allow_interpreter(false);
+
+  for sig in [
+    bad_simple.to_string(),
+    bad_simple.to_unprefixed_base64(),
+    bad_full.to_string(),
+    bad_full.to_unprefixed_base64(),
+  ] {
+    assert!(with_interp
+      .verify(&p2wsh_addr, "no-interp", &sig)
+      .is_invalid());
+    assert!(no_interp
+      .verify(&p2wsh_addr, "no-interp", &sig)
+      .is_inconclusive());
+  }
+
+  // Annexed non-template tapscript with SIGHASH_NONE: default verifier catches
+  // the bad sighash via verify_taproot_annex_required_rules -> Invalid, while
+  // allow_interpreter(false) skips miniscript -> Inconclusive.
+  let keypair = Keypair::from_secret_key(&secp, &key.inner);
+  let (xonly, _) = XOnlyPublicKey::from_keypair(&keypair);
+  let tapscript = ScriptBuf::builder()
+    .push_x_only_key(&xonly)
+    .push_opcode(opcodes::all::OP_CHECKSIGVERIFY)
+    .push_opcode(opcodes::all::OP_PUSHNUM_1)
+    .into_script();
+  let (p2tr_addr, mut tx, sig, cb) = p2tr_script_path_spend(&tapscript, &key, TapSighashType::None);
+  tx.input[0].witness =
+    Witness::from_slice(&[sig.to_vec(), tapscript.as_bytes().to_vec(), cb, vec![0x50]]);
+  let annexed_full = Proof::Full(tx).to_string();
+  assert!(with_interp
+    .verify(&p2tr_addr, "foo", &annexed_full)
+    .is_invalid());
+  assert!(no_interp
+    .verify(&p2tr_addr, "foo", &annexed_full)
+    .is_inconclusive());
+
+  // Proof of Funds with a non-template P2WSH proof input carrying an invalid
+  // signature: default Verifier -> Invalid via interpreter,
+  // allow_interpreter(false) -> Inconclusive.
+  let (pof_addr, mut pof_psbt) = pof_with_p2wpkh_challenge(&[pof_p2tr_proof_input()]);
+  pof_psbt.inputs[1]
+    .witness_utxo
+    .as_mut()
+    .unwrap()
+    .script_pubkey = ScriptBuf::new_p2wsh(&pk_script.wscript_hash());
+  pof_psbt.inputs[1].final_script_witness = Some(Witness::from_slice(&[
+    bad_sig.as_slice(),
+    pk_script.as_bytes(),
+  ]));
+  let pof_str = Proof::ProofOfFunds(pof_psbt).to_string();
+  assert!(with_interp
+    .verify(&pof_addr, POF_P2TR_MESSAGE, &pof_str)
+    .is_invalid());
+  assert!(no_interp
+    .verify(&pof_addr, POF_P2TR_MESSAGE, &pof_str)
+    .is_inconclusive());
+
+  // Standard templates still verify normally when allow_interpreter(false).
+  let segwit = addr(SEGWIT_ADDRESS);
+  let valid_simple = sign_simple(&segwit, "ok", &[key], None)
+    .unwrap()
+    .to_string();
+  assert!(no_interp
+    .verify(&segwit, "ok", &valid_simple)
+    .is_valid_unconstrained());
+  assert!(no_interp
+    .verify(&segwit, "wrong", &valid_simple)
+    .is_invalid());
+
+  // Static checks (e.g. OP_CODESEPARATOR) still reject as Invalid even when
+  // allow_interpreter(false).
+  let codesep_script = ScriptBuf::builder()
+    .push_opcode(opcodes::all::OP_CODESEPARATOR)
+    .push_opcode(opcodes::all::OP_PUSHNUM_1)
+    .into_script();
+  let codesep_addr = Address::p2wsh(&codesep_script, bitcoin::Network::Bitcoin);
+  let codesep_simple = Proof::Simple(Witness::from_slice(&[codesep_script.as_bytes()])).to_string();
+  assert!(matches!(
+    no_interp
+      .verify(&codesep_addr, "m", &codesep_simple)
+      .error(),
+    Some(Error::CodeSeparator)
+  ));
 }

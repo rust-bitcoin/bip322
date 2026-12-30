@@ -211,9 +211,9 @@ impl Proof {
   ///    (or the corresponding decode error).
   ///
   /// To require a specific variant regardless of payload structure, use
-  /// [`Proof::from_base64_for_variant`]. To verify directly without parsing
-  /// into a `Proof` (preserving address-specific `Inconclusive` results for
-  /// over-limit witnesses), use [`crate::verify`].
+  /// [`Proof::from_base64_for_variant`]. To verify directly under a custom
+  /// policy (e.g. rejecting Proof of Funds before decoding), use
+  /// [`crate::Verifier`] or [`crate::verify`].
   pub fn from_base64(encoded: &str) -> Result<Self> {
     if let Some(variant) = verify::prefixed_or_pof_variant(encoded) {
       return Self::from_base64_for_variant(encoded, variant.into_variant());

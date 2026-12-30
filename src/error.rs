@@ -107,6 +107,13 @@ pub enum Error {
   TrailingBytes,
   #[snafu(display("Proof exceeds local resource limits"))]
   ResourceLimit,
+  #[snafu(display("Proof is timelocked (nLockTime={lock_time}, nSequence={sequence})"))]
+  Timelocked {
+    lock_time: LockTime,
+    sequence: Sequence,
+  },
+  #[snafu(display("Signature variant `{variant}` is not allowed by verifier policy"))]
+  VariantNotAllowed { variant: Variant },
 }
 
 /// Bounds attacker-supplied text embedded in decode errors so malformed

@@ -515,7 +515,9 @@ fn unknown_transaction_version_is_inconclusive_only_after_required_rules() {
   let to_spend = create_to_spend(&address, "foo");
   let mut psbt = create_to_sign(&to_spend, None, LockParams::default()).unwrap();
   psbt.unsigned_tx.version = Version(3);
+  let secp = Secp256k1::new();
   let witness = create_message_signature_p2wpkh(
+    &secp,
     &psbt,
     &PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap(),
     &to_spend.output[0],
@@ -1231,5 +1233,130 @@ fn parse_multisig_enforces_instruction_count_and_threshold() {
   assert!(matches!(
     parse_multisig(&threshold_too_high),
     Err(Error::InvalidWitness)
+  ));
+}
+
+#[test]
+fn non_minimal_push_in_unexecuted_branch_is_not_rejected_invalid() {
+  // SPEC-2: MINIMALDATA applies only to executed pushes. Non-minimal pushes
+  // inside an unexecuted OP_IF branch (P4a P2WSH, P4b P2SH, P4c Tapscript)
+  // are consensus-valid and must return Inconclusive rather than Invalid.
+  let unexecuted_non_minimal =
+    ScriptBuf::from_bytes(vec![0x00, 0x63, 0x4c, 0x01, 0x05, 0x67, 0x51, 0x68]);
+
+  // P4a: P2WSH
+  let p2wsh_addr = Address::p2wsh(&unexecuted_non_minimal, bitcoin::Network::Bitcoin);
+  let p2wsh_witness = Witness::from_slice(&[unexecuted_non_minimal.as_bytes()]);
+  assert!(
+    verify_witness(&p2wsh_addr, "spec2", &p2wsh_witness).is_inconclusive(),
+    "P2WSH unexecuted non-minimal push must be Inconclusive"
+  );
+  let p2wsh_simple = Proof::Simple(p2wsh_witness).to_string();
+  assert!(verify_simple(&p2wsh_addr, "spec2", &p2wsh_simple).is_inconclusive());
+
+  // P4b: P2SH
+  let p2sh_addr = Address::p2sh(&unexecuted_non_minimal, bitcoin::Network::Bitcoin).unwrap();
+  let p2sh_to_sign = create_to_sign_tx(
+    &create_to_spend(&p2sh_addr, "spec2"),
+    push_only_script(&unexecuted_non_minimal),
+    Witness::new(),
+    LockParams::default(),
+  )
+  .unwrap();
+  assert!(
+    verify_transaction(&p2sh_addr, "spec2", &p2sh_to_sign).is_inconclusive(),
+    "P2SH unexecuted non-minimal push must be Inconclusive"
+  );
+
+  // P4c: Tapscript `OP_0 OP_IF PUSHDATA1(1, 0x05) OP_ENDIF <xonly_key> OP_CHECKSIG`
+  let secp = Secp256k1::new();
+  let key = pk(WIF_PRIVATE_KEY);
+  let keypair = Keypair::from_secret_key(&secp, &key.inner);
+  let (xonly, _) = XOnlyPublicKey::from_keypair(&keypair);
+  let mut tap_bytes = vec![0x00, 0x63, 0x4c, 0x01, 0x05, 0x68, 0x20];
+  tap_bytes.extend_from_slice(&xonly.serialize());
+  tap_bytes.push(opcodes::all::OP_CHECKSIG.to_u8());
+  let tapscript = ScriptBuf::from_bytes(tap_bytes);
+  let (p2tr_addr, mut tx, signature, control_block) =
+    p2tr_script_path_spend(&tapscript, &key, TapSighashType::Default);
+  tx.input[0].witness = Witness::from_slice(&[
+    signature.to_vec(),
+    tapscript.as_bytes().to_vec(),
+    control_block,
+  ]);
+  assert!(
+    verify_transaction(&p2tr_addr, "foo", &tx).is_inconclusive(),
+    "Tapscript unexecuted non-minimal push must be Inconclusive"
+  );
+
+  // Executed non-minimal push AFTER a closed OP_IF ... OP_ENDIF block returns
+  // if_depth to 0 and must be rejected as Invalid(InvalidWitness).
+  let post_endif_non_minimal =
+    ScriptBuf::from_bytes(vec![0x00, 0x63, 0x51, 0x68, 0x4c, 0x01, 0x05]);
+  let post_addr = Address::p2wsh(&post_endif_non_minimal, bitcoin::Network::Bitcoin);
+  let post_witness = Witness::from_slice(&[post_endif_non_minimal.as_bytes()]);
+  assert!(matches!(
+    verify_witness(&post_addr, "spec2", &post_witness),
+    Verification::Invalid(Error::InvalidWitness)
+  ));
+
+  // OP_PUSHBYTES_1 0x00 (`0x01 0x00`) and 0x11 (`0x01 0x11`) are minimal under
+  // Bitcoin consensus, while `0x01 0x01..=0x10` and `0x01 0x81` are non-minimal.
+  for minimal_byte in [0x00u8, 0x11] {
+    let script = ScriptBuf::from_bytes(vec![0x01, minimal_byte, 0x75, 0x51]);
+    let addr = Address::p2wsh(&script, bitcoin::Network::Bitcoin);
+    let witness = Witness::from_slice(&[script.as_bytes()]);
+    assert!(
+      verify_witness(&addr, "spec2", &witness).is_inconclusive(),
+      "OP_PUSHBYTES_1 0x{minimal_byte:02x} is minimal"
+    );
+  }
+  for non_minimal_byte in [0x01u8, 0x10, 0x81] {
+    let script = ScriptBuf::from_bytes(vec![0x01, non_minimal_byte, 0x75, 0x51]);
+    let addr = Address::p2wsh(&script, bitcoin::Network::Bitcoin);
+    let witness = Witness::from_slice(&[script.as_bytes()]);
+    assert!(
+      matches!(
+        verify_witness(&addr, "spec2", &witness),
+        Verification::Invalid(Error::InvalidWitness)
+      ),
+      "OP_PUSHBYTES_1 0x{non_minimal_byte:02x} must be rejected as non-minimal"
+    );
+  }
+
+  // OP_PUSHDATA2 (`0x4d`): 0xff bytes is non-minimal (Invalid), 0x100 bytes is minimal (Inconclusive).
+  let mut pushdata2_255 = vec![0x4d, 0xff, 0x00];
+  pushdata2_255.extend_from_slice(&[0xaa; 0xff]);
+  pushdata2_255.extend_from_slice(&[0x75, 0x51]);
+  let pd2_bad = ScriptBuf::from_bytes(pushdata2_255);
+  assert!(matches!(
+    verify_witness(
+      &Address::p2wsh(&pd2_bad, bitcoin::Network::Bitcoin),
+      "spec2",
+      &Witness::from_slice(&[pd2_bad.as_bytes()]),
+    ),
+    Verification::Invalid(Error::InvalidWitness)
+  ));
+
+  let mut pushdata2_256 = vec![0x4d, 0x00, 0x01];
+  pushdata2_256.extend_from_slice(&[0xaa; 0x100]);
+  pushdata2_256.extend_from_slice(&[0x75, 0x51]);
+  let pd2_ok = ScriptBuf::from_bytes(pushdata2_256);
+  assert!(verify_witness(
+    &Address::p2wsh(&pd2_ok, bitcoin::Network::Bitcoin),
+    "spec2",
+    &Witness::from_slice(&[pd2_ok.as_bytes()]),
+  )
+  .is_inconclusive());
+
+  // Unconditionally executed OP_PUSHDATA4 (`0x4e`) is always invalid.
+  let pushdata4 = ScriptBuf::from_bytes(vec![0x4e, 0x01, 0x00, 0x00, 0x00, 0xaa, 0x75, 0x51]);
+  assert!(matches!(
+    verify_witness(
+      &Address::p2wsh(&pushdata4, bitcoin::Network::Bitcoin),
+      "spec2",
+      &Witness::from_slice(&[pushdata4.as_bytes()]),
+    ),
+    Verification::Invalid(Error::InvalidWitness)
   ));
 }

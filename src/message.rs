@@ -39,6 +39,33 @@ impl LockParams {
       Version(0)
     }
   }
+
+  /// Whether both `lock_time` and `sequence` are zero (`LockParams::default()`),
+  /// matching BIP-322 simple, legacy, and default full/proof-of-funds proofs.
+  pub fn is_zero(&self) -> bool {
+    self.lock_time == LockTime::ZERO && self.sequence == Sequence::ZERO
+  }
+
+  /// Whether neither an absolute timelock (`lock_time != 0`) nor a non-zero
+  /// BIP-68 relative timelock (`sequence`) is active.
+  ///
+  /// Accepts both `Sequence::ZERO` (the BIP-322 default, representing a 0-block
+  /// relative locktime) and sequences with the BIP-68 disable flag set (such as
+  /// `Sequence::MAX` or `Sequence::ENABLE_LOCKTIME_NO_RBF`, commonly emitted by
+  /// wallets). Note that calling `!sequence.is_relative_lock_time()` directly
+  /// would wrongly reject `Sequence::ZERO`; use this helper instead.
+  pub fn is_unconstrained(&self) -> bool {
+    self.lock_time == LockTime::ZERO
+      && self.sequence.to_relative_lock_time().map_or(true, |rl| {
+        matches!(
+          rl,
+          bitcoin::relative::LockTime::Blocks(height) if height.value() == 0
+        ) || matches!(
+          rl,
+          bitcoin::relative::LockTime::Time(time) if time.value() == 0
+        )
+      })
+  }
 }
 
 /// Create the tagged message hash.
@@ -232,16 +259,10 @@ pub(crate) fn create_proof_psbt(
 
   let mut total = Amount::ZERO;
   for (index, input) in proof_inputs.iter().enumerate() {
-    if input.prevout.value > Amount::MAX_MONEY {
-      return Err(Error::InvalidProofInput {
-        index,
-        reason: "prevout value exceeds MAX_MONEY".into(),
-      });
-    }
     total =
       checked_add_money(total, input.prevout.value).ok_or_else(|| Error::InvalidProofInput {
         index,
-        reason: "total proven value exceeds MAX_MONEY".into(),
+        reason: "proven value exceeds MAX_MONEY".into(),
       })?;
     set_proof_input_utxo(&mut psbt.inputs[index + 1], input, index)?;
   }
@@ -276,6 +297,10 @@ fn set_proof_input_utxo(
     .as_ref()
     .ok_or_else(|| invalid("legacy input requires prev_tx"))?;
 
+  if prev_tx.total_size() > MAX_ENCODING_SIZE {
+    return Err(invalid("prev_tx exceeds maximum PSBT value size"));
+  }
+
   if prev_tx.compute_txid() != input.outpoint.txid {
     return Err(invalid("prev_tx txid does not match outpoint"));
   }
@@ -294,10 +319,11 @@ fn set_proof_input_utxo(
   Ok(())
 }
 
-/// Rejects an address the simple format cannot prove. A simple proof is
-/// only a witness, so it is restricted to native segwit addresses.
+/// Rejects an address the simple format cannot prove. Per BIP-322, the simple
+/// format is restricted to `P2WPKH`, `P2WSH`, and `P2TR`.
 pub(crate) fn require_simple_format(address: &Address) -> Result<()> {
-  if !matches!(address.to_address_data(), AddressData::Segwit { .. }) {
+  let spk = address.script_pubkey();
+  if !(spk.is_p2wpkh() || spk.is_p2wsh() || spk.is_p2tr()) {
     return Err(Error::SimpleFormatUnsupported {
       address: address.to_string(),
     });
@@ -324,6 +350,21 @@ pub(crate) fn signed_message_key() -> bitcoin::psbt::raw::Key {
     type_value: PSBT_GLOBAL_GENERIC_SIGNED_MESSAGE,
     key: Vec::new(),
   }
+}
+
+/// Extracts `PSBT_GLOBAL_GENERIC_SIGNED_MESSAGE` (`0x09`) if present,
+/// rejecting any `0x09` entry carrying non-empty key data per BIP-174 / BIP-322.
+pub(crate) fn signed_message_field(psbt: &Psbt) -> Result<Option<&[u8]>> {
+  let mut found = None;
+  for (key, value) in &psbt.unknown {
+    if key.type_value == PSBT_GLOBAL_GENERIC_SIGNED_MESSAGE {
+      if !key.key.is_empty() {
+        return Err(Error::ToSignInvalid);
+      }
+      found = Some(value.as_slice());
+    }
+  }
+  Ok(found)
 }
 
 /// The BIP-137 double-SHA256 message hash for arbitrary message bytes.
@@ -405,23 +446,67 @@ where
   Ok(Some((payload, bytes)))
 }
 
+/// Variant detected from an explicit BIP-322 prefix or Base64 PSBT magic.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrefixedVariant {
+  Simple,
+  Full,
+  ProofOfFunds,
+}
+
+impl PrefixedVariant {
+  pub(crate) const fn prefix(self) -> &'static str {
+    match self {
+      Self::Simple => SIMPLE_SIGNATURE_PREFIX,
+      Self::Full => FULL_SIGNATURE_PREFIX,
+      Self::ProofOfFunds => POF_SIGNATURE_PREFIX,
+    }
+  }
+
+  pub(crate) const fn into_variant(self) -> Variant {
+    match self {
+      Self::Simple => Variant::Simple,
+      Self::Full => Variant::Full,
+      Self::ProofOfFunds => Variant::ProofOfFunds,
+    }
+  }
+}
+
+/// Splits a BIP-322 variant prefix (`smp`, `ful`, or `pof`) when `signature` is
+/// not Base64-aligned (`len % 4 != 0`).
+///
+/// Standard padded Base64 always has `len % 4 == 0`, whereas a prefixed
+/// BIP-322 signature (`smp`/`ful`/`pof` + padded Base64) has `len % 4 == 3`.
+/// Ignoring prefixes when `signature.len() % 4 == 0` prevents valid unprefixed
+/// Base64 payloads that happen to start with `"smp"`, `"ful"`, or `"pof"` from
+/// being misclassified as prefixed.
+pub(crate) fn split_variant_prefix(signature: &str) -> Option<(PrefixedVariant, &str)> {
+  if signature.len() % 4 == 0 {
+    return None;
+  }
+  for variant in [
+    PrefixedVariant::Simple,
+    PrefixedVariant::Full,
+    PrefixedVariant::ProofOfFunds,
+  ] {
+    if let Some(rest) = signature.strip_prefix(variant.prefix()) {
+      return Some((variant, rest));
+    }
+  }
+  None
+}
+
 /// Strips the variant prefix, rejecting a signature encoded for a different variant.
 /// An unprefixed signature is returned unchanged.
 pub(crate) fn strip_variant_prefix(signature: &str, expected: ExpectedPrefix) -> Result<&str> {
-  for (prefix, variant) in [
-    (SIMPLE_SIGNATURE_PREFIX, Variant::Simple),
-    (FULL_SIGNATURE_PREFIX, Variant::Full),
-    (POF_SIGNATURE_PREFIX, Variant::ProofOfFunds),
-  ] {
-    if let Some(rest) = signature.strip_prefix(prefix) {
-      if Some(prefix) != expected.prefix() {
-        return Err(Error::SignatureVariantMismatch {
-          expected: expected.name().into(),
-          found: variant.as_str().into(),
-        });
-      }
-      return Ok(rest);
+  if let Some((variant, rest)) = split_variant_prefix(signature) {
+    if Some(variant.prefix()) != expected.prefix() {
+      return Err(Error::SignatureVariantMismatch {
+        expected: expected.name().into(),
+        found: variant.into_variant().as_str().into(),
+      });
     }
+    return Ok(rest);
   }
 
   Ok(signature)

@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) fn decode_simple(address: &Address, signature: &str) -> Result<Option<Witness>> {
+pub(super) fn decode_simple(address: &Address, signature: &str) -> Result<Witness> {
   // A simple proof is only a witness, so reject addresses whose valid spend
   // needs a scriptSig before decoding attacker-controlled data.
   require_simple_format(address)?;
@@ -14,10 +14,10 @@ pub(super) fn decode_simple(address: &Address, signature: &str) -> Result<Option
     return Err(Error::ToSignInvalid);
   };
 
-  decode_witness_bytes(address, &bytes)
+  witness_from_bytes(&bytes)
 }
 
-pub(super) fn decode_full(address: &Address, to_sign: &str) -> Result<Option<Transaction>> {
+pub(super) fn decode_full(to_sign: &str) -> Result<Transaction> {
   let Some((to_sign, bytes)) = decode_bounded_payload(
     to_sign,
     ExpectedPrefix::Full,
@@ -28,7 +28,7 @@ pub(super) fn decode_full(address: &Address, to_sign: &str) -> Result<Option<Tra
     return Err(Error::ToSignInvalid);
   };
 
-  decode_tx_bytes(address, &bytes, to_sign)
+  decode_tx_bytes(&bytes, to_sign)
 }
 
 /// Decodes a proof of funds. `Ok(None)` means it exceeds a local resource
@@ -48,57 +48,39 @@ pub(super) fn decode_pof(to_sign: &str) -> Result<Option<Psbt>> {
   decode_psbt_bytes(&bytes)
 }
 
-/// Preflights and consensus-decodes a witness against `address`'s witness
-/// item limit policy (`Ok(None)` means `Inconclusive`).
-pub(crate) fn decode_witness_bytes(address: &Address, bytes: &[u8]) -> Result<Option<Witness>> {
-  decode_witness_inner(bytes, Some, || match witness_limit(address) {
-    WitnessLimit::Invalid => Err(Error::InvalidWitness),
-    WitnessLimit::Inconclusive => Ok(None),
+/// Preflights and consensus-decodes a `to_sign` transaction.
+pub(crate) fn decode_tx_bytes(bytes: &[u8], to_sign: &str) -> Result<Transaction> {
+  decode_tx_inner(bytes, |source| Error::TransactionConsensusDecode {
+    source,
+    transaction: error::truncate_for_error(to_sign),
   })
 }
 
-/// Preflights and consensus-decodes a `to_sign` transaction against
-/// `address`'s witness item limit policy (`Ok(None)` means `Inconclusive`).
-pub(crate) fn decode_tx_bytes(
-  address: &Address,
-  bytes: &[u8],
-  to_sign: &str,
-) -> Result<Option<Transaction>> {
-  decode_tx_inner(
-    bytes,
-    Some,
-    || match witness_limit(address) {
-      WitnessLimit::Invalid => Err(Error::ToSignInvalid),
-      WitnessLimit::Inconclusive => Ok(None),
-    },
-    |source| Error::TransactionConsensusDecode {
-      source,
-      transaction: error::truncate_for_error(to_sign),
-    },
-  )
-}
-
-/// Preflights and decodes a proof-of-funds PSBT. `Ok(None)` means a local
-/// resource limit was exceeded.
+/// Preflights and decodes a proof-of-funds PSBT. Structural errors (malformed
+/// encoding, trailing bytes, or `outputs != 1`) are always rejected as `Err`
+/// before local resource limits (`Ok(None)` -> `Inconclusive`) are applied.
 pub(crate) fn decode_psbt_bytes(bytes: &[u8]) -> Result<Option<Psbt>> {
   if bytes.len() > MAX_POF_DECODED_SIZE {
     return Ok(None);
   }
 
-  let shape = match preflight::psbt(bytes) {
-    preflight::Check::Valid(shape) => shape,
-    preflight::Check::Malformed => return Err(Error::ToSignInvalid),
-    preflight::Check::OverLimit => return Ok(None),
-  };
-
-  // rust-bitcoin allocates a map for every input and output, so bound both
-  // before decoding. The input bound matches `verify_pof`'s, so an encoded
-  // proof gets the same verdict as the typed one.
-  if shape.inputs > MAX_PROOF_INPUTS {
-    return Ok(None);
-  }
-  if shape.outputs != 1 {
+  let Some(scan) = preflight::psbt_scan(bytes) else {
     return Err(Error::ToSignInvalid);
+  };
+  if scan.trailing_bytes {
+    return Err(Error::TrailingBytes);
+  }
+  if scan.shape.inputs < 2 || scan.shape.outputs != 1 {
+    return Err(Error::ToSignInvalid);
+  }
+
+  // Bound input count, total map pair count (heap amplification), and total
+  // witness items before rust-bitcoin allocates maps and witness buffers.
+  if scan.shape.inputs > MAX_PROOF_INPUTS
+    || scan.pairs > MAX_PSBT_MAP_PAIRS
+    || scan.total_witness_items > MAX_PSBT_WITNESS_ITEMS
+  {
+    return Ok(None);
   }
 
   decode_exact(bytes, |reader| {
@@ -107,65 +89,41 @@ pub(crate) fn decode_psbt_bytes(bytes: &[u8]) -> Result<Option<Psbt>> {
   .map(Some)
 }
 
-/// Decodes an unprefixed witness payload for [`crate::Proof`], returning
-/// [`Error::ToSignInvalid`] over the consensus weight bound and
-/// [`Error::ResourceLimit`] on over-limit witness item counts (callers without
-/// an address context cannot apply address-dependent upgradeable rules).
+/// Preflights and consensus-decodes a witness payload.
 pub(crate) fn witness_from_bytes(bytes: &[u8]) -> Result<Witness> {
-  decode_witness_inner(bytes, std::convert::identity, || Err(Error::ResourceLimit))
-}
-
-/// Decodes an unprefixed transaction payload for [`crate::Proof`].
-pub(crate) fn transaction_from_bytes(bytes: &[u8]) -> Result<Transaction> {
-  decode_tx_inner(
-    bytes,
-    std::convert::identity,
-    || Err(Error::ResourceLimit),
-    |_| Error::ToSignInvalid,
-  )
-}
-
-fn decode_witness_inner<T>(
-  bytes: &[u8],
-  on_valid: impl FnOnce(Witness) -> T,
-  on_over_limit: impl FnOnce() -> Result<T>,
-) -> Result<T> {
   // A witness this large exceeds the weight limit on its own.
   if bytes.len() > MAX_ENCODING_SIZE {
     return Err(Error::ToSignInvalid);
   }
-  match preflight::witness_with_limit(bytes, Some(MAX_WITNESS_ITEMS)) {
-    preflight::Check::Valid(()) => {}
-    preflight::Check::Malformed => return Err(Error::InvalidWitness),
-    preflight::Check::OverLimit => return on_over_limit(),
+  if !preflight::witness(bytes) {
+    return Err(Error::InvalidWitness);
   }
 
   decode_exact(bytes, |reader| {
     Witness::consensus_decode_from_finite_reader(reader).context(error::WitnessMalformed)
   })
-  .map(on_valid)
 }
 
-fn decode_tx_inner<T>(
+/// Decodes an unprefixed transaction payload for [`crate::Proof`].
+pub(crate) fn transaction_from_bytes(bytes: &[u8]) -> Result<Transaction> {
+  decode_tx_inner(bytes, |_| Error::ToSignInvalid)
+}
+
+fn decode_tx_inner(
   bytes: &[u8],
-  on_valid: impl FnOnce(Transaction) -> T,
-  on_over_limit: impl FnOnce() -> Result<T>,
   on_decode_err: impl FnOnce(bitcoin::consensus::encode::Error) -> Error,
-) -> Result<T> {
+) -> Result<Transaction> {
   // A transaction this large exceeds the weight limit.
   if bytes.len() > MAX_ENCODING_SIZE {
     return Err(Error::ToSignInvalid);
   }
-  match preflight::transaction_with_limit(bytes, Some(MAX_WITNESS_ITEMS)) {
-    preflight::Check::Valid(()) => {}
-    preflight::Check::Malformed => return Err(Error::ToSignInvalid),
-    preflight::Check::OverLimit => return on_over_limit(),
+  if !preflight::transaction(bytes) {
+    return Err(Error::ToSignInvalid);
   }
 
   decode_exact(bytes, |reader| {
     Transaction::consensus_decode_from_finite_reader(reader).map_err(on_decode_err)
   })
-  .map(on_valid)
 }
 
 /// Decodes an unprefixed PSBT payload for [`crate::Proof`].
@@ -173,27 +131,6 @@ pub(crate) fn psbt_from_bytes(bytes: &[u8]) -> Result<Psbt> {
   match decode_psbt_bytes(bytes)? {
     Some(psbt) => Ok(psbt),
     None => Err(Error::ResourceLimit),
-  }
-}
-
-/// How an address's verification treats a witness over the item limit.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum WitnessLimit {
-  /// The limit is consensus-derived for this address type.
-  Invalid,
-  /// The witness may be valid under an upgradeable rule.
-  Inconclusive,
-}
-
-/// The witness item limit policy for an address. V0's stack limit is a
-/// consensus rule; V1 and future witness versions may use upgrade mechanisms
-/// such as `OP_SUCCESSx` or unknown leaf versions, which are inconclusive
-/// rather than invalid.
-fn witness_limit(address: &Address) -> WitnessLimit {
-  if address.script_pubkey().witness_version() == Some(bitcoin::WitnessVersion::V0) {
-    WitnessLimit::Invalid
-  } else {
-    WitnessLimit::Inconclusive
   }
 }
 

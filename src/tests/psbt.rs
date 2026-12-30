@@ -648,7 +648,13 @@ fn psbt_message_sighash_and_finalizer_rules_are_enforced() {
   assert_valid(verify_transaction(&address, binary_message, &tx));
 
   // A manually crafted non-UTF-8 0x09 field is rejected on verification.
-  let mut non_utf8_psbt = create_bip322_psbt(&address, "foo", None).unwrap();
+  let mut non_utf8_psbt = create_bip322_psbt_with_options(
+    &address,
+    "foo",
+    &[pof_p2tr_proof_input()],
+    SignOptions::default(),
+  )
+  .unwrap();
   non_utf8_psbt
     .unknown
     .insert(signed_message_key(), vec![0xff]);

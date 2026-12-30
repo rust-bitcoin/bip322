@@ -203,6 +203,46 @@ impl<'a> Spend<'a> {
     }
   }
 
+  /// Estimated legacy sighash count for a dedicated legacy template spend
+  /// (`P2pkh` or `P2sh` multisig). Returns `0` for SegWit and non-template
+  /// spends so uncommitted tapscripts never affect the pre-loop template cap.
+  pub(crate) fn legacy_template_sighashes(&self) -> usize {
+    match &self.kind {
+      SpendKind::P2pkh(_) => 1,
+      SpendKind::P2sh { redeem, .. } if redeem.multisig().is_some() => 1,
+      _ => 0,
+    }
+  }
+
+  /// Estimated signature-checking operations the miniscript fallback
+  /// interpreter would execute for this non-template spend. Called only after
+  /// static checks and Taproot leaf commitment have succeeded.
+  pub(crate) fn interpreter_sigops(&self) -> usize {
+    match &self.kind {
+      SpendKind::P2sh { redeem, .. } => script_sigops(redeem.script(), true).max(1),
+      SpendKind::Bare => script_sigops(&self.prevout().script_pubkey, true).max(1),
+      SpendKind::P2wsh(witness_script) => script_sigops(witness_script.script(), true).max(1),
+      SpendKind::P2tr {
+        path: TaprootPath::Script(leaf),
+        ..
+      } => leaf
+        .claimed_tapscript()
+        .map_or(1, |script| tapscript_sigops(script).max(1)),
+      SpendKind::P2pkh(_)
+      | SpendKind::P2wpkh(_)
+      | SpendKind::P2tr { .. }
+      | SpendKind::UnknownWitness => 0,
+    }
+  }
+
+  /// Byte length of the script the miniscript interpreter would parse for this
+  /// input (the redeem/witness/tapscript when present, otherwise `scriptPubKey`).
+  pub(crate) fn interpreter_script_len(&self) -> usize {
+    self
+      .inner_script()
+      .map_or_else(|| self.prevout().script_pubkey.len(), Script::len)
+  }
+
   /// The script this input executes after its scriptPubKey: the committed
   /// redeem or witness script, or the tapscript a script-path witness claims.
   /// The tapscript is not committed to yet, so this may only feed
@@ -360,29 +400,80 @@ fn p2sh_kind<'a>(txin: &'a TxIn, script_pubkey: &Script) -> Result<SpendKind<'a>
   Ok(SpendKind::P2sh { redeem, pushes })
 }
 
-/// Enforces the limits every executed legacy and v0 witness script obeys: at
-/// most `MAX_SCRIPT_SIZE` bytes, minimal pushes, and at most
-/// `MAX_OPS_PER_SCRIPT` non-push opcodes.
+/// Whether a push instruction at `offset` in `script_bytes` uses a minimal
+/// encoding per Bitcoin Core's `CheckMinimalPush` (`SCRIPT_VERIFY_MINIMALDATA`).
+///
+/// `OP_PUSHDATA4` (`0x4e`) requires `data.len() > 0xffff` to be minimal, which
+/// always exceeds `MAX_SCRIPT_ELEMENT_SIZE` (520 bytes), so an unconditionally
+/// executed `OP_PUSHDATA4` is never consensus-valid.
+fn is_minimal_push(opcode_byte: u8, data: &[u8]) -> bool {
+  match opcode_byte {
+    0x01 => !matches!(data, [0x81 | 1..=16]),
+    0x4c => data.len() >= 76,
+    0x4d => data.len() > 0xff,
+    0x4e => false,
+    _ => true,
+  }
+}
+
+/// Checks static script syntax: every push must be decodable, any push outside
+/// `OP_IF`/`OP_NOTIF`...`OP_ENDIF` (i.e. unconditionally executed) must obey
+/// `MINIMALDATA`, and when `max_ops` is `Some(limit)`, at most `limit`
+/// non-push opcodes may appear. Non-minimal pushes inside conditional branches
+/// are allowed here so unexecuted branches remain consensus-valid.
+fn check_script_instructions(script: &Script, max_ops: Option<usize>) -> Result<()> {
+  let bytes = script.as_bytes();
+  let mut non_push_opcodes = 0;
+  let mut if_depth: usize = 0;
+  for instruction in script.instruction_indices() {
+    match instruction {
+      Ok((offset, Instruction::PushBytes(push))) => {
+        if if_depth == 0 && !is_minimal_push(bytes[offset], push.as_bytes()) {
+          return Err(Error::InvalidWitness);
+        }
+      }
+      Ok((_, Instruction::Op(opcode))) => {
+        match opcode {
+          opcodes::all::OP_IF | opcodes::all::OP_NOTIF => {
+            if_depth = if_depth.saturating_add(1);
+          }
+          opcodes::all::OP_ENDIF => {
+            if_depth = if_depth.saturating_sub(1);
+          }
+          _ => {}
+        }
+        if let Some(limit) = max_ops {
+          if opcode.to_u8() > opcodes::all::OP_PUSHNUM_16.to_u8() {
+            non_push_opcodes += 1;
+            if non_push_opcodes > limit {
+              return Err(Error::InvalidWitness);
+            }
+          }
+        }
+      }
+      Err(_) => return Err(Error::InvalidWitness),
+    }
+  }
+  Ok(())
+}
+
+/// Checks tapscript static syntax (decodable pushes and unconditional
+/// `MINIMALDATA`, with no size or opcode count cap per BIP-342).
+pub(crate) fn check_tapscript_syntax(script: &Script) -> Result<()> {
+  check_script_instructions(script, None)
+}
+
+/// Enforces the static consensus limits every executed legacy and v0 witness
+/// script obeys: at most `MAX_SCRIPT_SIZE` bytes, decodable pushes (enforcing
+/// `MINIMALDATA` only on unconditionally executed pushes outside
+/// `OP_IF`/`OP_NOTIF`...`OP_ENDIF`), and at most `MAX_OPS_PER_SCRIPT` non-push
+/// opcodes.
 fn check_script(script: &Script) -> Result<()> {
   if script.len() > MAX_SCRIPT_SIZE {
     return Err(Error::InvalidWitness);
   }
 
-  let mut non_push_opcodes = 0;
-  for instruction in script.instructions_minimal() {
-    match instruction {
-      Ok(Instruction::Op(opcode)) if opcode.to_u8() > opcodes::all::OP_PUSHNUM_16.to_u8() => {
-        non_push_opcodes += 1;
-        if non_push_opcodes > MAX_OPS_PER_SCRIPT {
-          return Err(Error::InvalidWitness);
-        }
-      }
-      Ok(_) => {}
-      Err(_) => return Err(Error::InvalidWitness),
-    }
-  }
-
-  Ok(())
+  check_script_instructions(script, Some(MAX_OPS_PER_SCRIPT))
 }
 
 /// Enforces the v0 witness stack limits: at most `MAX_STACK_SIZE` items of
@@ -450,6 +541,42 @@ fn script_sigops(script: &Script, accurate: bool) -> usize {
     }
   }
   count
+}
+
+/// Counts signature-checking opcodes in a tapscript (`OP_CHECKSIG`,
+/// `OP_CHECKSIGVERIFY`, `OP_CHECKSIGADD`).
+fn tapscript_sigops(script: &Script) -> usize {
+  let mut count: usize = 0;
+  for instruction in script.instructions() {
+    match instruction {
+      Ok(Instruction::Op(
+        opcodes::all::OP_CHECKSIG | opcodes::all::OP_CHECKSIGVERIFY | opcodes::all::OP_CHECKSIGADD,
+      )) => {
+        count = count.saturating_add(1);
+      }
+      Ok(_) => {}
+      Err(_) => break,
+    }
+  }
+  count
+}
+
+/// Extracts the pushed key bytes of a minimal `<key> OP_CHECKSIG` tapscript
+/// template, if `script` matches that exact two-instruction shape.
+pub(super) fn single_key_tapscript_push(script: &Script) -> Option<&PushBytes> {
+  let mut instructions = script.instructions_minimal();
+  match (
+    instructions.next(),
+    instructions.next(),
+    instructions.next(),
+  ) {
+    (
+      Some(Ok(Instruction::PushBytes(key))),
+      Some(Ok(Instruction::Op(opcodes::all::OP_CHECKSIG))),
+      None,
+    ) => Some(key),
+    _ => None,
+  }
 }
 
 /// Whether a script contains OP_CODESEPARATOR as an opcode (occurrences

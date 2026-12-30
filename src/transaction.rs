@@ -21,10 +21,16 @@ pub(crate) fn validate_outpoints(transaction: &Transaction) -> Result<()> {
   Ok(())
 }
 
-/// Validates PSBT map cardinality and transaction outpoints.
+/// Validates PSBT map cardinality, BIP-174 unsigned transaction invariants
+/// (empty `script_sig` and `witness`), and transaction outpoints.
 pub(crate) fn validate_psbt_structure(psbt: &Psbt) -> Result<()> {
   if psbt.inputs.len() != psbt.unsigned_tx.input.len()
     || psbt.outputs.len() != psbt.unsigned_tx.output.len()
+    || psbt
+      .unsigned_tx
+      .input
+      .iter()
+      .any(|txin| !txin.script_sig.is_empty() || !txin.witness.is_empty())
   {
     return Err(Error::ToSignInvalid);
   }

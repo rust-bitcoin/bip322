@@ -335,8 +335,10 @@ fn pof_challenge_utxo_must_be_the_challenge_output() {
       .iter()
       .map(|input| input.witness_utxo.clone().unwrap())
       .collect();
-    let challenge = create_message_signature_p2wpkh(&psbt, challenge_key, &prevouts[0], 0).unwrap();
+    let challenge =
+      create_message_signature_p2wpkh(&secp, &psbt, challenge_key, &prevouts[0], 0).unwrap();
     let proof = create_message_signature_taproot(
+      &secp,
       &psbt,
       &PrivateKey::from_wif(POF_P2TR_PROVEN_KEY_1).unwrap(),
       &prevouts,
@@ -731,30 +733,21 @@ fn transaction_weight_is_enforced_for_full_and_pof() {
     Verification::Invalid(Error::InvalidWitness)
   ));
 
-  // unsigned_tx weight is enforced independently before extraction even when
-  // final_script_sig clears the inflated script_sig during extraction.
-  let base_unsigned_bytes = bitcoin::consensus::serialize(&pof.unsigned_tx).len();
-  // Non-witness bytes have weight 4 each; replacing the 1-byte empty scriptSig
-  // length with a 5-byte CompactSize + L bytes adds (4 + L) base bytes.
-  let max_bytes = (bitcoin::Weight::MAX_BLOCK.to_wu() / 4) as usize;
-  let exact_script_len = max_bytes - base_unsigned_bytes - 4;
-
-  let mut exact_unsigned = pof.clone();
-  exact_unsigned.unsigned_tx.input[0].script_sig = ScriptBuf::from_bytes(vec![0; exact_script_len]);
-  exact_unsigned.inputs[0].final_script_sig = Some(ScriptBuf::new());
-  assert_eq!(
-    exact_unsigned.unsigned_tx.weight(),
-    bitcoin::Weight::MAX_BLOCK
-  );
-  assert_valid(verify_psbt(&address, POF_P2TR_MESSAGE, &exact_unsigned));
-
-  let mut over_unsigned = pof;
-  over_unsigned.unsigned_tx.input[0].script_sig =
-    ScriptBuf::from_bytes(vec![0; exact_script_len + 1]);
-  over_unsigned.inputs[0].final_script_sig = Some(ScriptBuf::new());
-  assert!(over_unsigned.unsigned_tx.weight() > bitcoin::Weight::MAX_BLOCK);
+  // BIP-174 requires unsigned_tx scriptSigs and witnesses to be empty; non-empty
+  // fields are rejected on the typed path too (matching wire deserialization).
+  let mut dirty_script_sig = pof.clone();
+  dirty_script_sig.unsigned_tx.input[0].script_sig =
+    ScriptBuf::from_bytes(vec![opcodes::all::OP_PUSHNUM_1.to_u8()]);
+  dirty_script_sig.inputs[0].final_script_sig = Some(ScriptBuf::new());
   assert!(matches!(
-    verify_psbt(&address, POF_P2TR_MESSAGE, &over_unsigned),
+    verify_psbt(&address, POF_P2TR_MESSAGE, &dirty_script_sig),
+    Verification::Invalid(Error::ToSignInvalid)
+  ));
+
+  let mut dirty_witness = pof;
+  dirty_witness.unsigned_tx.input[0].witness = Witness::from_slice(&[b"dirty"]);
+  assert!(matches!(
+    verify_psbt(&address, POF_P2TR_MESSAGE, &dirty_witness),
     Verification::Invalid(Error::ToSignInvalid)
   ));
 }
@@ -777,26 +770,21 @@ fn excessive_pof_input_count_is_inconclusive() {
   }
   assert_eq!(psbt.unsigned_tx.input.len(), MAX_PROOF_INPUTS);
 
-  // At exactly MAX_PROOF_INPUTS, the bound does not trigger Inconclusive: a
-  // structurally malformed proof (two outputs) is rejected as Invalid.
-  let mut exact_malformed = psbt.clone();
-  exact_malformed
-    .unsigned_tx
-    .output
-    .push(exact_malformed.unsigned_tx.output[0].clone());
-  exact_malformed
-    .outputs
-    .push(exact_malformed.outputs[0].clone());
+  // At exactly MAX_PROOF_INPUTS with a valid single output, the bound does not
+  // trigger Inconclusive (or ResourceLimit on Proof::from_base64): a later
+  // validation error (wrong challenge outpoint) is reported as Invalid.
+  let mut exact_bad_challenge = psbt.clone();
+  exact_bad_challenge.unsigned_tx.input[0]
+    .previous_output
+    .vout = 1;
+  let exact_encoded = encoded(&exact_bad_challenge);
+  assert!(Proof::from_base64(&exact_encoded).is_ok());
   assert!(matches!(
-    verify_pof(
-      &addr(SEGWIT_ADDRESS),
-      POF_P2TR_MESSAGE,
-      &encoded(&exact_malformed)
-    ),
+    verify_pof(&addr(SEGWIT_ADDRESS), POF_P2TR_MESSAGE, &exact_encoded),
     Verification::Invalid(Error::ToSignInvalid)
   ));
   assert!(matches!(
-    verify_psbt(&address, POF_P2TR_MESSAGE, &exact_malformed),
+    verify_psbt(&address, POF_P2TR_MESSAGE, &exact_bad_challenge),
     Verification::Invalid(Error::ToSignInvalid)
   ));
 
@@ -806,8 +794,13 @@ fn excessive_pof_input_count_is_inconclusive() {
   psbt.inputs.push(psbt.inputs[1].clone());
   assert_eq!(psbt.unsigned_tx.input.len(), MAX_PROOF_INPUTS + 1);
 
+  let over_encoded = encoded(&psbt);
   assert!(matches!(
-    verify_pof(&addr(SEGWIT_ADDRESS), POF_P2TR_MESSAGE, &encoded(&psbt)),
+    Proof::from_base64(&over_encoded),
+    Err(Error::ResourceLimit)
+  ));
+  assert!(matches!(
+    verify_pof(&addr(SEGWIT_ADDRESS), POF_P2TR_MESSAGE, &over_encoded),
     Verification::Inconclusive
   ));
   assert!(matches!(
@@ -815,8 +808,8 @@ fn excessive_pof_input_count_is_inconclusive() {
     Verification::Inconclusive
   ));
 
-  // The bound precedes every other check, so typed and encoded proofs agree
-  // even when the proof is also malformed.
+  // Structural output-count validation (`outputs != 1`) precedes local resource
+  // limits so both typed and encoded verifiers reject malformed PSBTs as Invalid.
   psbt
     .unsigned_tx
     .output
@@ -824,11 +817,11 @@ fn excessive_pof_input_count_is_inconclusive() {
   psbt.outputs.push(psbt.outputs[0].clone());
   assert!(matches!(
     verify_pof(&addr(SEGWIT_ADDRESS), POF_P2TR_MESSAGE, &encoded(&psbt)),
-    Verification::Inconclusive
+    Verification::Invalid(Error::ToSignInvalid)
   ));
   assert!(matches!(
     verify_psbt(&address, POF_P2TR_MESSAGE, &psbt),
-    Verification::Inconclusive
+    Verification::Invalid(Error::ToSignInvalid)
   ));
 }
 
@@ -1060,6 +1053,18 @@ fn pof_rejects_prevout_values_and_totals_exceeding_max_money() {
   let address = addr(POF_P2TR_ADDRESS);
   let key = pk(POF_P2TR_CHALLENGE_KEY);
 
+  // Exact MAX_MONEY on a single input is accepted by producer, verifier, and claimed_utxos.
+  let exact_max = ProofInput {
+    prevout: TxOut {
+      value: Amount::MAX_MONEY,
+      ..pof_p2tr_proof_input().prevout
+    },
+    ..pof_p2tr_proof_input()
+  };
+  let exact_proof = sign_pof(&address, POF_P2TR_MESSAGE, &[key], None, &[exact_max]).unwrap();
+  assert!(exact_proof.verify(&address, POF_P2TR_MESSAGE).is_valid());
+  assert_eq!(exact_proof.claimed_utxos().unwrap().len(), 1);
+
   // Producer rejects a single input above MAX_MONEY.
   let over_max = ProofInput {
     prevout: TxOut {
@@ -1162,4 +1167,178 @@ fn pof_rejects_prevout_values_and_totals_exceeding_max_money() {
     sign_bip322_psbt_input(&mut sum_over, &key, 0),
     Err(Error::ToSignInvalid)
   ));
+}
+
+#[test]
+fn pof_rejects_non_empty_0x09_keydata_and_oversized_non_witness_utxo() {
+  // SEC-4: 0x09 (PSBT_GLOBAL_GENERIC_SIGNED_MESSAGE) with non-empty key data
+  // is rejected by verify_psbt, verify_pof, and detect_bip322_psbt whether
+  // alone or alongside a canonical 0x09 key.
+  let (address, base_psbt) = pof_with_p2wpkh_challenge(&[pof_p2tr_proof_input()]);
+  let bad_key = bitcoin::psbt::raw::Key {
+    type_value: PSBT_GLOBAL_GENERIC_SIGNED_MESSAGE,
+    key: vec![0x42],
+  };
+
+  let mut alongside = base_psbt.clone();
+  alongside
+    .unknown
+    .insert(bad_key.clone(), b"other message".to_vec());
+  let alongside_str = Proof::ProofOfFunds(alongside.clone()).to_string();
+  assert!(matches!(
+    verify_psbt(&address, POF_P2TR_MESSAGE, &alongside),
+    Verification::Invalid(Error::ToSignInvalid)
+  ));
+  assert!(matches!(
+    verify_pof(&address, POF_P2TR_MESSAGE, &alongside_str),
+    Verification::Invalid(Error::ToSignInvalid)
+  ));
+  assert!(detect_bip322_psbt(&alongside).is_none());
+
+  let mut only_bad = base_psbt.clone();
+  only_bad.unknown.remove(&signed_message_key());
+  only_bad.unknown.insert(bad_key, b"other message".to_vec());
+  let only_bad_str = Proof::ProofOfFunds(only_bad.clone()).to_string();
+  assert!(matches!(
+    verify_psbt(&address, POF_P2TR_MESSAGE, &only_bad),
+    Verification::Invalid(Error::ToSignInvalid)
+  ));
+  assert!(matches!(
+    verify_pof(&address, POF_P2TR_MESSAGE, &only_bad_str),
+    Verification::Invalid(Error::ToSignInvalid)
+  ));
+  assert!(detect_bip322_psbt(&only_bad).is_none());
+
+  // SEC-3: unsigned_tx with non-empty script_sig or witness is rejected across
+  // typed verify_psbt, sign_bip322_psbt_input, finalize_bip322_psbt, and claimed_utxos.
+  let mut dirty_psbt = create_bip322_psbt_with_options(
+    &address,
+    POF_P2TR_MESSAGE,
+    &[pof_p2tr_proof_input()],
+    SignOptions::default(),
+  )
+  .unwrap();
+  dirty_psbt.unsigned_tx.input[1].script_sig =
+    ScriptBuf::from_bytes(vec![opcodes::all::OP_PUSHNUM_1.to_u8()]);
+  assert!(matches!(
+    sign_bip322_psbt_input(&mut dirty_psbt, &pk(WIF_PRIVATE_KEY), 0),
+    Err(Error::ToSignInvalid)
+  ));
+  assert!(matches!(
+    finalize_bip322_psbt(dirty_psbt.clone()),
+    Err(Error::ToSignInvalid)
+  ));
+  assert!(matches!(
+    Proof::ProofOfFunds(dirty_psbt).claimed_utxos(),
+    Err(Error::ToSignInvalid)
+  ));
+
+  // SEC-3: non_witness_utxo == MAX_ENCODING_SIZE is accepted, while > MAX_ENCODING_SIZE
+  // is rejected consistently by producers, typed verify_psbt, encoded verify_pof, and claimed_utxos.
+  let secp = Secp256k1::new();
+  let key = pk(WIF_PRIVATE_KEY);
+  let p2pkh_spk = ScriptBuf::new_p2pkh(&key.public_key(&secp).pubkey_hash());
+  let mut exact_prev = Transaction {
+    version: Version(2),
+    lock_time: LockTime::ZERO,
+    input: vec![TxIn::default()],
+    output: vec![
+      TxOut {
+        value: Amount::from_sat(1000),
+        script_pubkey: p2pkh_spk.clone(),
+      },
+      TxOut {
+        value: Amount::ZERO,
+        script_pubkey: ScriptBuf::new(),
+      },
+    ],
+  };
+  let base_prev_size = exact_prev.total_size();
+  // Replacing the 1-byte empty script length with a 5-byte CompactSize + L bytes adds (4 + L) bytes.
+  exact_prev.output[1].script_pubkey =
+    ScriptBuf::from_bytes(vec![0; MAX_ENCODING_SIZE - base_prev_size - 4]);
+  assert_eq!(exact_prev.total_size(), MAX_ENCODING_SIZE);
+  let exact_input = ProofInput {
+    outpoint: OutPoint {
+      txid: exact_prev.compute_txid(),
+      vout: 0,
+    },
+    prevout: exact_prev.output[0].clone(),
+    prev_tx: Some(exact_prev),
+    private_keys: vec![key],
+    witness_script: None,
+  };
+  assert!(create_bip322_psbt_with_options(
+    &address,
+    POF_P2TR_MESSAGE,
+    &[exact_input],
+    SignOptions::default(),
+  )
+  .is_ok());
+
+  let oversized_prev = Transaction {
+    version: Version(2),
+    lock_time: LockTime::ZERO,
+    input: vec![TxIn::default()],
+    output: vec![
+      TxOut {
+        value: Amount::from_sat(1000),
+        script_pubkey: p2pkh_spk,
+      },
+      TxOut {
+        value: Amount::ZERO,
+        script_pubkey: ScriptBuf::from_bytes(vec![0; MAX_ENCODING_SIZE]),
+      },
+    ],
+  };
+  assert!(oversized_prev.total_size() > MAX_ENCODING_SIZE);
+  let oversized_input = ProofInput {
+    outpoint: OutPoint {
+      txid: oversized_prev.compute_txid(),
+      vout: 0,
+    },
+    prevout: oversized_prev.output[0].clone(),
+    prev_tx: Some(oversized_prev.clone()),
+    private_keys: vec![key],
+    witness_script: None,
+  };
+  assert!(matches!(
+    sign_pof(&address, POF_P2TR_MESSAGE, &[key], None, &[oversized_input]),
+    Err(Error::InvalidProofInput { index: 0, .. })
+  ));
+
+  let mut typed_oversized = base_psbt;
+  typed_oversized.unsigned_tx.input[1].previous_output = OutPoint {
+    txid: oversized_prev.compute_txid(),
+    vout: 0,
+  };
+  typed_oversized.inputs[1].witness_utxo = None;
+  typed_oversized.inputs[1].non_witness_utxo = Some(oversized_prev);
+  assert!(matches!(
+    verify_psbt(&address, POF_P2TR_MESSAGE, &typed_oversized),
+    Verification::Invalid(Error::ToSignInvalid)
+  ));
+  assert!(matches!(
+    Proof::ProofOfFunds(typed_oversized).claimed_utxos(),
+    Err(Error::ToSignInvalid)
+  ));
+
+  // detect_bip322_psbt also enforces MAX_ENCODING_SIZE on input 0's non_witness_utxo:
+  // exact MAX_ENCODING_SIZE is detected, while MAX_ENCODING_SIZE + 1 is rejected.
+  let make_detect_psbt = |target_to_spend_size: usize| -> Psbt {
+    let base = create_to_spend_from_script(&ScriptBuf::new(), "detect-size");
+    let spk_len = target_to_spend_size - base.total_size() - 4;
+    let to_spend =
+      create_to_spend_from_script(&ScriptBuf::from_bytes(vec![0x51; spk_len]), "detect-size");
+    assert_eq!(to_spend.total_size(), target_to_spend_size);
+    let mut psbt = create_to_sign(&to_spend, None, LockParams::default()).unwrap();
+    psbt
+      .unknown
+      .insert(signed_message_key(), b"detect-size".to_vec());
+    psbt.inputs[0].witness_utxo = None;
+    psbt.inputs[0].non_witness_utxo = Some(to_spend);
+    psbt
+  };
+  assert!(detect_bip322_psbt(&make_detect_psbt(MAX_ENCODING_SIZE)).is_some());
+  assert!(detect_bip322_psbt(&make_detect_psbt(MAX_ENCODING_SIZE + 1)).is_none());
 }

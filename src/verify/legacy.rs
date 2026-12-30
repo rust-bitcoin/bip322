@@ -43,10 +43,7 @@ fn verify_legacy_checked(
   }
 
   let recovered = signature
-    .recover_pubkey(
-      &Secp256k1::verification_only(),
-      signed_msg_hash_bytes(message),
-    )
+    .recover_pubkey(secp_verify(), signed_msg_hash_bytes(message))
     .context(error::LegacyRecover)?;
 
   if address.script_pubkey() != ScriptBuf::new_p2pkh(&recovered.pubkey_hash()) {

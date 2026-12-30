@@ -47,6 +47,8 @@ pub(crate) fn verify_p2tr(
   annex: Option<&[u8]>,
   path: &TaprootPath,
   sighash_cache: &mut SighashCache<&Transaction>,
+  base_size: usize,
+  interpreter_budget: &mut InterpreterBudget,
 ) -> Result<Option<InputVerification>> {
   // The annex is reserved for upgrades, so a spend using it is at best
   // inconclusive.
@@ -83,12 +85,7 @@ pub(crate) fn verify_p2tr(
   {
     return Err(Error::InvalidWitness);
   }
-  if tapscript
-    .instructions_minimal()
-    .any(|instruction| instruction.is_err())
-  {
-    return Err(Error::InvalidWitness);
-  }
+  check_tapscript_syntax(tapscript)?;
 
   if tapscript.is_empty() {
     // BIP342: an empty tapscript leaves the initial stack, which must then
@@ -119,7 +116,9 @@ pub(crate) fn verify_p2tr(
       Ok(Some(satisfied))
     }
     None if annex.is_some() => {
-      verify_taproot_annex_required_rules(spend)?;
+      if interpreter_budget.try_consume(spend.interpreter_sigops(), base_size) {
+        verify_taproot_annex_required_rules(spend)?;
+      }
       Ok(Some(InputVerification::Inconclusive))
     }
     None => Ok(None),

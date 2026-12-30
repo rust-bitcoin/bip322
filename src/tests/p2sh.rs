@@ -121,8 +121,10 @@ fn sign_p2sh_p2wpkh_rejects_mismatched_key() {
   let to_spend = create_to_spend(&victim, "foo");
   let mut to_sign = create_to_sign(&to_spend, None, LockParams::default()).unwrap();
 
+  let secp = Secp256k1::new();
   assert!(matches!(
     create_message_signature_p2sh_p2wpkh(
+      &secp,
       &mut to_sign,
       &PrivateKey::from_wif(WIF_PRIVATE_KEY).unwrap(),
       &to_spend.output[0],
@@ -866,8 +868,10 @@ fn producers_reject_oversized_redeem_scripts() {
     .assume_checked();
   let other_to_spend = create_to_spend(&other_address, "foo");
   let mut other_psbt = create_bip322_psbt(&other_address, "foo", None).unwrap();
+  let secp = Secp256k1::new();
   assert!(matches!(
     create_message_signature_p2sh_multisig(
+      &secp,
       &mut other_psbt,
       &[private_key],
       &max_redeem,

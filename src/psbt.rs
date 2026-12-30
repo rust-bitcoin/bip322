@@ -28,7 +28,8 @@ pub struct Bip322Psbt {
 /// Confirming `Some` only identifies the PSBT structure and extracts the
 /// message and challenge; always display both to the user before signing.
 pub fn detect_bip322_psbt(psbt: &Psbt) -> Option<Bip322Psbt> {
-  let message = String::from_utf8(psbt.unknown.get(&signed_message_key())?.clone()).ok()?;
+  let message_bytes = signed_message_field(psbt).ok()??;
+  let message = String::from_utf8(message_bytes.to_vec()).ok()?;
 
   if psbt.inputs.len() != psbt.unsigned_tx.input.len()
     || psbt.outputs.len() != psbt.unsigned_tx.output.len()
@@ -44,7 +45,7 @@ pub fn detect_bip322_psbt(psbt: &Psbt) -> Option<Bip322Psbt> {
   }
 
   let non_witness_utxo = if let Some(tx) = &first.non_witness_utxo {
-    if tx.compute_txid() != first_txin.previous_output.txid {
+    if tx.total_size() > MAX_ENCODING_SIZE || tx.compute_txid() != first_txin.previous_output.txid {
       return None;
     }
     Some(tx.output.get(first_txin.previous_output.vout as usize)?)

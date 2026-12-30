@@ -768,8 +768,10 @@ proptest! {
   }
 }
 
-/// Unknown witness versions v2..=v16 are anyone-can-spend under VERIFY_ALL
-/// and must return Inconclusive in bip322 (never Valid, never Invalid).
+/// Unknown witness versions v2..=v16 are anyone-can-spend under VERIFY_ALL:
+/// Full verification must return Inconclusive (never Valid, never Invalid),
+/// while Simple is restricted to P2WPKH, P2WSH, and P2TR per BIP-322 and must
+/// return Invalid(SimpleFormatUnsupported).
 #[test]
 fn unknown_witness_versions_are_inconclusive() {
   for ver_num in 2u8..=16u8 {
@@ -799,11 +801,17 @@ fn unknown_witness_versions_are_inconclusive() {
       &address,
       "future segwit",
       &Witness::new(),
-      true,
+      false,
       &format!("unknown witness version v{ver_num} (simple)"),
     );
     assert!(k_smp.is_ok());
-    assert!(v_smp.is_inconclusive());
+    assert!(
+      matches!(
+        v_smp,
+        Verification::Invalid(bip322::Error::SimpleFormatUnsupported { .. })
+      ),
+      "unknown witness v{ver_num} simple must be Invalid(SimpleFormatUnsupported), got {v_smp:?}"
+    );
   }
 }
 

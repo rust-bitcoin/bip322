@@ -52,7 +52,7 @@ pub fn sign_bip322_psbt_input(
     let internal = TemporaryKeypair::new(Keypair::from_secret_key(&secp, &private_key.inner));
     let (x_only_public_key, _parity) = XOnlyPublicKey::from_keypair(internal.as_keypair());
 
-    let sighash = SighashCache::new(psbt.unsigned_tx.clone())
+    let sighash = SighashCache::new(&psbt.unsigned_tx)
       .taproot_key_spend_signature_hash(
         input_index,
         &sighash::Prevouts::All(&prevouts),
@@ -103,7 +103,7 @@ pub fn sign_bip322_psbt_input(
       return Err(Error::PublicKeyMismatch);
     }
 
-    let sighash = SighashCache::new(psbt.unsigned_tx.clone())
+    let sighash = SighashCache::new(&psbt.unsigned_tx)
       .p2wpkh_signature_hash(input_index, challenge, value, sighash_type)
       .expect("signature hash should compute");
     secp256k1::Message::from_digest_slice(sighash.as_ref())
@@ -112,7 +112,7 @@ pub fn sign_bip322_psbt_input(
     if *challenge != ScriptBuf::new_p2pkh(&pub_key.pubkey_hash()) {
       return Err(Error::PublicKeyMismatch);
     }
-    let sighash = SighashCache::new(psbt.unsigned_tx.clone())
+    let sighash = SighashCache::new(&psbt.unsigned_tx)
       .legacy_signature_hash(input_index, challenge, sighash_type.to_u32())
       .expect("signature hash should compute");
     secp256k1::Message::from_digest_slice(sighash.as_ref())
@@ -137,7 +137,7 @@ pub fn sign_bip322_psbt_input(
       return Err(Error::PublicKeyMismatch);
     }
     psbt.inputs[input_index].redeem_script = Some(redeem.clone());
-    let sighash = SighashCache::new(psbt.unsigned_tx.clone())
+    let sighash = SighashCache::new(&psbt.unsigned_tx)
       .p2wpkh_signature_hash(input_index, &redeem, value, sighash_type)
       .expect("signature hash should compute");
     secp256k1::Message::from_digest_slice(sighash.as_ref())
@@ -169,12 +169,12 @@ pub fn sign_bip322_psbt_input(
     )?;
 
     let sighash = if is_witness {
-      SighashCache::new(psbt.unsigned_tx.clone())
+      SighashCache::new(&psbt.unsigned_tx)
         .p2wsh_signature_hash(input_index, &script, value, sighash_type)
         .expect("signature hash should compute")
         .to_byte_array()
     } else {
-      SighashCache::new(psbt.unsigned_tx.clone())
+      SighashCache::new(&psbt.unsigned_tx)
         .legacy_signature_hash(input_index, &script, sighash_type.to_u32())
         .expect("signature hash should compute")
         .to_byte_array()

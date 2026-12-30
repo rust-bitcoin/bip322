@@ -2,6 +2,7 @@ use super::*;
 
 /// Signs a single input of a BIP-322 `to_sign` PSBT.
 pub(crate) fn sign_input(
+  secp: &Secp256k1<secp256k1::All>,
   to_sign: &mut Psbt,
   prevouts: &[TxOut],
   private_keys: &[PrivateKey],
@@ -16,6 +17,7 @@ pub(crate) fn sign_input(
 
   let witness = if spk.is_p2tr() {
     create_message_signature_taproot(
+      secp,
       to_sign,
       single_key(private_keys)?,
       prevouts,
@@ -26,6 +28,7 @@ pub(crate) fn sign_input(
     let ws = witness_script.ok_or(Error::InvalidWitness)?;
 
     create_message_signature_p2wsh(
+      secp,
       to_sign,
       private_keys,
       ws,
@@ -34,6 +37,7 @@ pub(crate) fn sign_input(
     )?
   } else if spk.is_p2wpkh() {
     create_message_signature_p2wpkh(
+      secp,
       to_sign,
       single_key(private_keys)?,
       &prevouts[input_index],
@@ -43,6 +47,7 @@ pub(crate) fn sign_input(
     match witness_script {
       Some(ws) if ws.is_p2wpkh() && *spk == ScriptBuf::new_p2sh(&ws.script_hash()) => {
         create_message_signature_p2sh_p2wpkh(
+          secp,
           to_sign,
           single_key(private_keys)?,
           &prevouts[input_index],
@@ -54,6 +59,7 @@ pub(crate) fn sign_input(
 
         if *spk == ScriptBuf::new_p2sh(&ws.script_hash()) {
           create_message_signature_p2sh_multisig(
+            secp,
             to_sign,
             private_keys,
             ws,
@@ -62,6 +68,7 @@ pub(crate) fn sign_input(
           )?
         } else if *spk == ScriptBuf::new_p2sh(&p2wsh_redeem.script_hash()) {
           create_message_signature_p2sh_p2wsh(
+            secp,
             to_sign,
             private_keys,
             ws,
@@ -73,6 +80,7 @@ pub(crate) fn sign_input(
         }
       }
       None => create_message_signature_p2sh_p2wpkh(
+        secp,
         to_sign,
         single_key(private_keys)?,
         &prevouts[input_index],
@@ -81,6 +89,7 @@ pub(crate) fn sign_input(
     }
   } else if spk.is_p2pkh() {
     create_message_signature_p2pkh(
+      secp,
       to_sign,
       single_key(private_keys)?,
       &prevouts[input_index],
@@ -101,6 +110,7 @@ pub(crate) fn sign_input(
 
 /// Sign for native P2WPKH inputs.
 pub(crate) fn create_message_signature_p2wpkh(
+  secp: &Secp256k1<secp256k1::All>,
   to_sign: &Psbt,
   private_key: &PrivateKey,
   prevout: &TxOut,
@@ -110,8 +120,7 @@ pub(crate) fn create_message_signature_p2wpkh(
     return Err(Error::ToSignInvalid);
   }
 
-  let secp = Secp256k1::new();
-  let pub_key = private_key.public_key(&secp);
+  let pub_key = private_key.public_key(secp);
   let p2wpkh_script = ScriptBuf::new_p2wpkh(
     &pub_key
       .wpubkey_hash()
@@ -124,7 +133,7 @@ pub(crate) fn create_message_signature_p2wpkh(
 
   sign_p2wpkh_witness(
     to_sign,
-    &secp,
+    secp,
     private_key,
     &pub_key,
     &p2wpkh_script,
@@ -136,6 +145,7 @@ pub(crate) fn create_message_signature_p2wpkh(
 /// Sign for P2SH-wrapped P2WPKH inputs, setting `final_script_sig` on
 /// `to_sign` and returning the witness.
 pub(crate) fn create_message_signature_p2sh_p2wpkh(
+  secp: &Secp256k1<secp256k1::All>,
   to_sign: &mut Psbt,
   private_key: &PrivateKey,
   prevout: &TxOut,
@@ -145,8 +155,7 @@ pub(crate) fn create_message_signature_p2sh_p2wpkh(
     return Err(Error::ToSignInvalid);
   }
 
-  let secp = Secp256k1::new();
-  let pub_key = private_key.public_key(&secp);
+  let pub_key = private_key.public_key(secp);
   let p2wpkh_script = ScriptBuf::new_p2wpkh(
     &pub_key
       .wpubkey_hash()
@@ -159,7 +168,7 @@ pub(crate) fn create_message_signature_p2sh_p2wpkh(
 
   let witness = sign_p2wpkh_witness(
     to_sign,
-    &secp,
+    secp,
     private_key,
     &pub_key,
     &p2wpkh_script,
@@ -182,7 +191,7 @@ fn sign_p2wpkh_witness(
   input_index: usize,
 ) -> Result<Witness> {
   let sighash_type = EcdsaSighashType::All;
-  let mut sighash_cache = SighashCache::new(to_sign.unsigned_tx.clone());
+  let mut sighash_cache = SighashCache::new(&to_sign.unsigned_tx);
 
   let sighash = sighash_cache
     .p2wpkh_signature_hash(input_index, p2wpkh_script, value, sighash_type)
@@ -228,6 +237,7 @@ impl Drop for TemporaryKeypair {
 
 /// Sign for taproot inputs
 pub(crate) fn create_message_signature_taproot(
+  secp: &Secp256k1<secp256k1::All>,
   to_sign: &Psbt,
   private_key: &PrivateKey,
   prevouts: &[TxOut],
@@ -238,8 +248,7 @@ pub(crate) fn create_message_signature_taproot(
     return Err(Error::ToSignInvalid);
   }
 
-  let secp = Secp256k1::new();
-  let internal = TemporaryKeypair::new(Keypair::from_secret_key(&secp, &private_key.inner));
+  let internal = TemporaryKeypair::new(Keypair::from_secret_key(secp, &private_key.inner));
 
   let sighash_type = TapSighashType::Default;
 
@@ -252,7 +261,7 @@ pub(crate) fn create_message_signature_taproot(
   let tweaked = TemporaryKeypair::new(
     internal
       .as_keypair()
-      .tap_tweak(&secp, to_sign.inputs[input_index].tap_merkle_root)
+      .tap_tweak(secp, to_sign.inputs[input_index].tap_merkle_root)
       .to_keypair(),
   );
 
@@ -292,6 +301,7 @@ pub(crate) fn create_message_signature_taproot(
 
 /// Sign for native P2WSH multisig inputs.
 pub(crate) fn create_message_signature_p2wsh(
+  secp: &Secp256k1<secp256k1::All>,
   to_sign: &Psbt,
   private_keys: &[PrivateKey],
   witness_script: &ScriptBuf,
@@ -307,6 +317,7 @@ pub(crate) fn create_message_signature_p2wsh(
   }
 
   sign_p2wsh_witness(
+    secp,
     to_sign,
     private_keys,
     witness_script,
@@ -318,6 +329,7 @@ pub(crate) fn create_message_signature_p2wsh(
 /// Sign for P2SH-wrapped P2WSH multisig inputs, setting `final_script_sig` on
 /// `to_sign` and returning the witness.
 pub(crate) fn create_message_signature_p2sh_p2wsh(
+  secp: &Secp256k1<secp256k1::All>,
   to_sign: &mut Psbt,
   private_keys: &[PrivateKey],
   witness_script: &ScriptBuf,
@@ -334,6 +346,7 @@ pub(crate) fn create_message_signature_p2sh_p2wsh(
   }
 
   let witness = sign_p2wsh_witness(
+    secp,
     to_sign,
     private_keys,
     witness_script,
@@ -347,15 +360,15 @@ pub(crate) fn create_message_signature_p2sh_p2wsh(
 }
 
 fn sign_p2wsh_witness(
+  secp: &Secp256k1<secp256k1::All>,
   to_sign: &Psbt,
   private_keys: &[PrivateKey],
   witness_script: &ScriptBuf,
   value: Amount,
   input_index: usize,
 ) -> Result<Witness> {
-  let secp = Secp256k1::new();
   let sighash_type = EcdsaSighashType::All;
-  let mut sighash_cache = SighashCache::new(to_sign.unsigned_tx.clone());
+  let mut sighash_cache = SighashCache::new(&to_sign.unsigned_tx);
 
   let sighash = sighash_cache
     .p2wsh_signature_hash(input_index, witness_script, value, sighash_type)
@@ -367,7 +380,7 @@ fn sign_p2wsh_witness(
   let mut witness = Witness::new();
   witness.push::<&[u8]>(&[]);
 
-  let signatures = ordered_multisig_signatures(&secp, witness_script, private_keys, &message)?;
+  let signatures = ordered_multisig_signatures(secp, witness_script, private_keys, &message)?;
 
   for signature in signatures {
     witness.push(signature)
@@ -381,6 +394,7 @@ fn sign_p2wsh_witness(
 /// Sign for bare P2SH multisig inputs, setting `final_script_sig` on `to_sign`
 /// and returning an empty witness.
 pub(crate) fn create_message_signature_p2sh_multisig(
+  secp: &Secp256k1<secp256k1::All>,
   to_sign: &mut Psbt,
   private_keys: &[PrivateKey],
   redeem_script: &ScriptBuf,
@@ -399,17 +413,16 @@ pub(crate) fn create_message_signature_p2sh_multisig(
     return Err(Error::WitnessScriptMismatch);
   }
 
-  let secp = Secp256k1::new();
   let sighash_type = EcdsaSighashType::All;
 
-  let sighash = SighashCache::new(to_sign.unsigned_tx.clone())
+  let sighash = SighashCache::new(&to_sign.unsigned_tx)
     .legacy_signature_hash(input_index, redeem_script, sighash_type.to_u32())
     .map_err(|_| Error::ToSignInvalid)?;
 
   let message = secp256k1::Message::from_digest_slice(sighash.as_ref())
     .expect("should be cryptographically secure hash");
 
-  let signatures = ordered_multisig_signatures(&secp, redeem_script, private_keys, &message)?;
+  let signatures = ordered_multisig_signatures(secp, redeem_script, private_keys, &message)?;
 
   // OP_0 <sig_1> .. <sig_m> <redeemScript>
   let mut builder = ScriptBuf::builder().push_opcode(opcodes::OP_0);
@@ -430,6 +443,7 @@ pub(crate) fn create_message_signature_p2sh_multisig(
 /// Sign for P2PKH inputs, setting `final_script_sig` on `to_sign` and
 /// returning an empty witness.
 pub(crate) fn create_message_signature_p2pkh(
+  secp: &Secp256k1<secp256k1::All>,
   to_sign: &mut Psbt,
   private_key: &PrivateKey,
   prevout: &TxOut,
@@ -439,15 +453,14 @@ pub(crate) fn create_message_signature_p2pkh(
     return Err(Error::ToSignInvalid);
   }
 
-  let secp = Secp256k1::new();
   let sighash_type = EcdsaSighashType::All;
-  let pub_key = private_key.public_key(&secp);
+  let pub_key = private_key.public_key(secp);
 
   if prevout.script_pubkey != ScriptBuf::new_p2pkh(&pub_key.pubkey_hash()) {
     return Err(Error::PublicKeyMismatch);
   }
 
-  let sighash = SighashCache::new(to_sign.unsigned_tx.clone())
+  let sighash = SighashCache::new(&to_sign.unsigned_tx)
     .legacy_signature_hash(input_index, &prevout.script_pubkey, sighash_type.to_u32())
     .map_err(|_| Error::ToSignInvalid)?;
   let msg = secp256k1::Message::from_digest_slice(sighash.as_ref())

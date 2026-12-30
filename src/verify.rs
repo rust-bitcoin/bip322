@@ -89,8 +89,23 @@ impl Verification {
   }
 
   /// Whether the proof verified.
+  ///
+  /// **Timelock warning:** For `Full` and `ProofOfFunds` proofs, this returns
+  /// `true` even when `time` (`nLockTime`) or `age` (`nSequence`) specifies a
+  /// future timelock ("valid at time T and age S"). Callers that require
+  /// immediately valid, unconstrained proofs (such as stateless authentication
+  /// servers) should use [`Self::is_valid_unconstrained`],
+  /// [`Self::into_unconstrained_result`], or [`Verifier::require_unconstrained`].
   pub fn is_valid(&self) -> bool {
     matches!(self, Verification::Valid { .. })
+  }
+
+  /// Whether the proof verified **and** carries no active timelocks (see
+  /// [`LockParams::is_unconstrained`]).
+  pub fn is_valid_unconstrained(&self) -> bool {
+    self
+      .lock_params()
+      .is_some_and(|locks| locks.is_unconstrained())
   }
 
   /// Whether the validator could not interpret the script; the proof is
@@ -138,6 +153,10 @@ impl Verification {
   /// [`Verification::Inconclusive`] maps to [`VerifyError::Inconclusive`] and
   /// [`Verification::Invalid`] maps to [`VerifyError::Invalid`], so callers
   /// using `?` never accidentally accept an inconclusive proof.
+  ///
+  /// **Timelock warning:** Do not discard the returned [`LockParams`] without
+  /// checking them if your application rejects future-timelocked proofs; use
+  /// [`Self::into_unconstrained_result`] when timelocks are not allowed.
   pub fn into_result(self) -> std::result::Result<LockParams, VerifyError> {
     match self {
       Verification::Valid { time, age } => Ok(LockParams {
@@ -147,6 +166,242 @@ impl Verification {
       Verification::Inconclusive => Err(VerifyError::Inconclusive),
       Verification::Invalid(source) => Err(VerifyError::Invalid { source }),
     }
+  }
+
+  /// Like [`Self::into_result`], but also rejects future-timelocked proofs
+  /// (where `!locks.is_unconstrained()`) with [`Error::Timelocked`].
+  pub fn into_unconstrained_result(self) -> std::result::Result<(), VerifyError> {
+    let locks = self.into_result()?;
+    if !locks.is_unconstrained() {
+      return Err(VerifyError::Invalid {
+        source: Error::Timelocked {
+          lock_time: locks.lock_time,
+          sequence: locks.sequence,
+        },
+      });
+    }
+    Ok(())
+  }
+}
+
+impl<V> VerifyReport<V> {
+  /// Whether the proof verified. See [`Verification::is_valid`] for timelock
+  /// caveats.
+  pub fn is_valid(&self) -> bool {
+    self.verification.is_valid()
+  }
+
+  /// Whether the proof verified with no active timelocks. See
+  /// [`Verification::is_valid_unconstrained`].
+  pub fn is_valid_unconstrained(&self) -> bool {
+    self.verification.is_valid_unconstrained()
+  }
+
+  /// Whether verification was [`Verification::Inconclusive`].
+  pub fn is_inconclusive(&self) -> bool {
+    self.verification.is_inconclusive()
+  }
+
+  /// Whether verification was [`Verification::Invalid`].
+  pub fn is_invalid(&self) -> bool {
+    self.verification.is_invalid()
+  }
+
+  /// The `(lock_time, sequence)` parameters the proof is valid at, if valid.
+  pub fn lock_params(&self) -> Option<LockParams> {
+    self.verification.lock_params()
+  }
+
+  /// The failure error, if the verdict is [`Verification::Invalid`].
+  pub fn error(&self) -> Option<&Error> {
+    self.verification.error()
+  }
+
+  /// Converts the verdict into `Result<LockParams, VerifyError>`. See
+  /// [`Verification::into_result`].
+  pub fn into_result(self) -> std::result::Result<LockParams, VerifyError> {
+    self.verification.into_result()
+  }
+
+  /// Converts the verdict into `Result<(), VerifyError>`, rejecting active
+  /// timelocks with [`Error::Timelocked`]. See
+  /// [`Verification::into_unconstrained_result`].
+  pub fn into_unconstrained_result(self) -> std::result::Result<(), VerifyError> {
+    self.verification.into_unconstrained_result()
+  }
+}
+
+/// Configurable verifier for auto-detecting BIP-322 / BIP-137 signatures under
+/// an explicit policy.
+///
+/// Defaults match [`verify`]: all four standard variants (`Simple`, `Full`,
+/// `ProofOfFunds`, `Legacy`) enabled, non-standard wallet compatibility quirks
+/// disabled, and timelocked proofs reported as `Valid { time, age }`.
+///
+/// Disallowed variants (such as [`Variant::ProofOfFunds`] when
+/// `allow_proof_of_funds(false)` is set) are rejected with
+/// [`Error::VariantNotAllowed`] **before** Base64 decoding or PSBT allocation,
+/// making this the recommended entry point for authentication servers.
+///
+/// # Example
+///
+/// ```no_run
+/// # use bitcoin::{Address, Network};
+/// # use std::str::FromStr;
+/// # fn check(address: &Address, message: &str, signature: &str) -> Result<(), bip322::VerifyError> {
+/// bip322::Verifier::new()
+///   .allow_compat(true)
+///   .allow_proof_of_funds(false)
+///   .allow_interpreter(false)
+///   .require_unconstrained(true)
+///   .verify(address, message, signature)
+///   .into_result()?;
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Verifier {
+  allow_simple: bool,
+  allow_full: bool,
+  allow_proof_of_funds: bool,
+  allow_legacy: bool,
+  allow_p2sh_simple: bool,
+  allow_bip137_segwit: bool,
+  allow_interpreter: bool,
+  require_unconstrained: bool,
+}
+
+impl Default for Verifier {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+impl Verifier {
+  /// Creates a strict BIP-322 verifier matching [`verify`].
+  pub const fn new() -> Self {
+    Self {
+      allow_simple: true,
+      allow_full: true,
+      allow_proof_of_funds: true,
+      allow_legacy: true,
+      allow_p2sh_simple: false,
+      allow_bip137_segwit: false,
+      allow_interpreter: true,
+      require_unconstrained: false,
+    }
+  }
+
+  /// Whether to accept standard BIP-322 [`Variant::Simple`] signatures.
+  pub const fn allow_simple(mut self, allow: bool) -> Self {
+    self.allow_simple = allow;
+    self
+  }
+
+  /// Whether to accept standard BIP-322 [`Variant::Full`] signatures.
+  pub const fn allow_full(mut self, allow: bool) -> Self {
+    self.allow_full = allow;
+    self
+  }
+
+  /// Whether to accept BIP-322 [`Variant::ProofOfFunds`] PSBTs.
+  ///
+  /// When `false`, `pof`-prefixed strings and unprefixed Base64 PSBT magic
+  /// (`psbt\xff`) are rejected with [`Error::VariantNotAllowed`] **before**
+  /// Base64 decoding or PSBT allocation.
+  pub const fn allow_proof_of_funds(mut self, allow: bool) -> Self {
+    self.allow_proof_of_funds = allow;
+    self
+  }
+
+  /// Whether to accept BIP-137 [`Variant::Legacy`] signatures (P2PKH flags
+  /// `27..=34`, and SegWit flags `35..=42` when [`Self::allow_bip137_segwit`]
+  /// is also enabled).
+  pub const fn allow_legacy(mut self, allow: bool) -> Self {
+    self.allow_legacy = allow;
+    self
+  }
+
+  /// Opt-in compatibility: accept unprefixed 2-item P2SH-P2WPKH simple
+  /// witnesses (e.g. Xverse `protocol: "BIP322"` on `3...` addresses) when
+  /// [`Self::allow_simple`] is enabled.
+  pub const fn allow_p2sh_simple(mut self, allow: bool) -> Self {
+    self.allow_p2sh_simple = allow;
+    self
+  }
+
+  /// Opt-in compatibility: accept BIP-137 SegWit recovery flags `35..=38`
+  /// (P2SH-P2WPKH) and `39..=42` (P2WPKH) when [`Self::allow_legacy`] is
+  /// enabled.
+  pub const fn allow_bip137_segwit(mut self, allow: bool) -> Self {
+    self.allow_bip137_segwit = allow;
+    self
+  }
+
+  /// Shorthand for enabling or disabling all non-standard wallet compatibility
+  /// formats ([`Self::allow_p2sh_simple`] and [`Self::allow_bip137_segwit`]).
+  pub const fn allow_compat(mut self, allow: bool) -> Self {
+    self.allow_p2sh_simple = allow;
+    self.allow_bip137_segwit = allow;
+    self
+  }
+
+  /// Whether to run the `miniscript` fallback interpreter on non-template
+  /// scripts (`true` by default).
+  ///
+  /// Because the fallback interpreter can never return [`Verification::Valid`]
+  /// (only `Inconclusive` or `Invalid`), callers that only accept `Valid`
+  /// proofs (such as authentication servers) can set this to `false` to skip
+  /// `miniscript` parsing and execution altogether, reporting non-template
+  /// scripts as [`Verification::Inconclusive`] after static checks.
+  pub const fn allow_interpreter(mut self, allow: bool) -> Self {
+    self.allow_interpreter = allow;
+    self
+  }
+
+  /// When `true`, any cryptographically valid proof carrying an active
+  /// absolute or relative timelock (`!locks.is_unconstrained()`) is rejected
+  /// with [`Error::Timelocked`].
+  pub const fn require_unconstrained(mut self, require: bool) -> Self {
+    self.require_unconstrained = require;
+    self
+  }
+
+  /// Auto-detects and verifies `signature` against `address` and `message`
+  /// under this verifier's policy.
+  pub fn verify(
+    &self,
+    address: &Address,
+    message: impl AsRef<[u8]>,
+    signature: &str,
+  ) -> VerifyReport<crate::compat::DetectedVariant> {
+    self.verify_inner(address, message, signature, true)
+  }
+
+  pub(crate) fn verify_inner(
+    &self,
+    address: &Address,
+    message: impl AsRef<[u8]>,
+    signature: &str,
+    collect_utxos: bool,
+  ) -> VerifyReport<crate::compat::DetectedVariant> {
+    let mut report = verify_auto(*self, address, message, signature, collect_utxos);
+    if self.require_unconstrained {
+      if let Verification::Valid { time, age } = report.verification {
+        let locks = LockParams {
+          lock_time: time,
+          sequence: age,
+        };
+        if !locks.is_unconstrained() {
+          report.verification = Verification::Invalid(Error::Timelocked {
+            lock_time: time,
+            sequence: age,
+          });
+          report.claimed_utxos.clear();
+        }
+      }
+    }
+    report
   }
 }
 
@@ -167,9 +422,17 @@ pub fn verify_simple(
   message: impl AsRef<[u8]>,
   signature: &str,
 ) -> Verification {
+  verify_simple_inner(address, message, signature, true)
+}
+
+fn verify_simple_inner(
+  address: &Address,
+  message: impl AsRef<[u8]>,
+  signature: &str,
+  allow_interpreter: bool,
+) -> Verification {
   match decode_simple(address, signature) {
-    Ok(Some(witness)) => verify_witness(address, message, &witness),
-    Ok(None) => Verification::Inconclusive,
+    Ok(witness) => verify_witness_owned(address, message, witness, allow_interpreter),
     Err(error) => Verification::Invalid(error),
   }
 }
@@ -180,11 +443,25 @@ pub fn verify_simple(
 /// A malformed encoding is reported as [`Verification::Invalid`], like any
 /// other failed check.
 ///
+/// **Timelock warning:** A `Valid` verdict may carry a future `time`
+/// (`nLockTime`) or `age` (`nSequence`). Check [`LockParams::is_unconstrained`]
+/// or use [`Verification::is_valid_unconstrained`] /
+/// [`Verification::into_unconstrained_result`] if future timelocks are not
+/// accepted.
+///
 /// Verification binds `address`'s `scriptPubKey`, not its network prefix.
 pub fn verify_full(address: &Address, message: impl AsRef<[u8]>, to_sign: &str) -> Verification {
-  match decode_full(address, to_sign) {
-    Ok(Some(to_sign)) => verify_transaction(address, message, &to_sign),
-    Ok(None) => Verification::Inconclusive,
+  verify_full_inner(address, message, to_sign, true)
+}
+
+fn verify_full_inner(
+  address: &Address,
+  message: impl AsRef<[u8]>,
+  to_sign: &str,
+  allow_interpreter: bool,
+) -> Verification {
+  match decode_full(to_sign) {
+    Ok(to_sign) => verify_transaction_inner(address, message, &to_sign, allow_interpreter),
     Err(error) => Verification::Invalid(error),
   }
 }
@@ -202,12 +479,20 @@ pub fn verify_full(address: &Address, message: impl AsRef<[u8]>, to_sign: &str) 
 /// input's previous output is resolved.
 ///
 /// A malformed encoding is reported as [`Verification::Invalid`], like any
-/// other failed check. A proof with more than [`MAX_PROOF_INPUTS`] inputs or
-/// larger than [`MAX_POF_DECODED_SIZE`] is [`Verification::Inconclusive`].
+/// other failed check. A proof exceeding local resource budgets (more than
+/// [`MAX_PROOF_INPUTS`] inputs, larger than [`MAX_POF_DECODED_SIZE`], excessive
+/// PSBT map entries, witness items, or uncached sighash work) is
+/// [`Verification::Inconclusive`].
+///
+/// **Timelock warning:** A `Valid` verdict may carry a future `time`
+/// (`nLockTime`) or `age` (`nSequence`). Check [`LockParams::is_unconstrained`]
+/// or use [`Verification::is_valid_unconstrained`] /
+/// [`Verification::into_unconstrained_result`] if future timelocks are not
+/// accepted.
 ///
 /// Verification binds `address`'s `scriptPubKey`, not its network prefix.
 pub fn verify_pof(address: &Address, message: impl AsRef<[u8]>, to_sign: &str) -> Verification {
-  verify_pof_inner(address, message, to_sign, false).0
+  verify_pof_inner(address, message, to_sign, false, true).0
 }
 
 /// Verifies a BIP-322 proof-of-funds signature and returns the proven UTXOs
@@ -224,7 +509,7 @@ pub fn verify_pof_with_utxos(
   message: impl AsRef<[u8]>,
   to_sign: &str,
 ) -> (Verification, Vec<ClaimedUtxo>) {
-  verify_pof_inner(address, message, to_sign, true)
+  verify_pof_inner(address, message, to_sign, true, true)
 }
 
 fn verify_pof_inner(
@@ -232,9 +517,10 @@ fn verify_pof_inner(
   message: impl AsRef<[u8]>,
   to_sign: &str,
   collect_utxos: bool,
+  allow_interpreter: bool,
 ) -> (Verification, Vec<ClaimedUtxo>) {
   match decode_pof(to_sign) {
-    Ok(Some(psbt)) => verify_psbt_inner(address, message, &psbt, collect_utxos),
+    Ok(Some(psbt)) => verify_psbt_inner(address, message, &psbt, collect_utxos, allow_interpreter),
     Ok(None) => (Verification::Inconclusive, Vec::new()),
     Err(error) => (Verification::Invalid(error), Vec::new()),
   }
@@ -267,13 +553,19 @@ fn verify_pof_inner(
 /// **Proof of funds caveat:** if [`Variant::ProofOfFunds`] is returned, a
 /// `Valid` verdict only checks signatures over claimed UTXO data, not that the
 /// UTXOs exist or are unspent on-chain. Use [`verify_detailed`] to inspect
-/// claimed UTXOs without re-decoding the PSBT.
+/// claimed UTXOs without re-decoding the PSBT, or [`Verifier::allow_proof_of_funds`]
+/// (`false`) to reject Proof of Funds payloads before decoding.
+///
+/// **Timelock warning:** `Full` and `ProofOfFunds` proofs may carry non-zero
+/// `time` (`nLockTime`) or `age` (`nSequence`); check
+/// [`Verification::is_valid_unconstrained`] or use
+/// [`Verifier::require_unconstrained`] when timelocks are not allowed.
 pub fn verify(
   address: &Address,
   message: impl AsRef<[u8]>,
   signature: &str,
 ) -> (Variant, Verification) {
-  let report = verify_auto(address, message, signature, false, false);
+  let report = Verifier::new().verify_inner(address, message, signature, false);
   (report.variant.variant(), report.verification)
 }
 
@@ -284,35 +576,18 @@ pub fn verify(
 /// `claimed_utxos` is populated only when the verdict is [`Verification::Valid`]
 /// for a proof-of-funds proof, and is empty otherwise.
 ///
-/// For non-standard wallet formats, see [`crate::compat::verify_detailed`].
+/// For non-standard wallet formats, see [`crate::compat::verify_detailed`] or
+/// [`Verifier`].
 pub fn verify_detailed(
   address: &Address,
   message: impl AsRef<[u8]>,
   signature: &str,
 ) -> VerifyReport<Variant> {
-  let report = verify_auto(address, message, signature, false, true);
+  let report = Verifier::new().verify_inner(address, message, signature, true);
   VerifyReport {
     variant: report.variant.variant(),
     verification: report.verification,
     claimed_utxos: report.claimed_utxos,
-  }
-}
-
-/// Variant detected from an explicit BIP-322 prefix or Base64 PSBT magic.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PrefixedVariant {
-  Simple,
-  Full,
-  ProofOfFunds,
-}
-
-impl PrefixedVariant {
-  pub(crate) const fn into_variant(self) -> Variant {
-    match self {
-      PrefixedVariant::Simple => Variant::Simple,
-      PrefixedVariant::Full => Variant::Full,
-      PrefixedVariant::ProofOfFunds => Variant::ProofOfFunds,
-    }
   }
 }
 
@@ -324,18 +599,15 @@ pub(crate) enum UnprefixedVariant {
   Legacy,
 }
 
-/// Detects an explicit BIP-322 variant prefix (`smp`, `ful`, `pof`) or
-/// unprefixed Base64 PSBT magic (`psbt\xff`).
+/// Detects an explicit BIP-322 variant prefix (`smp`, `ful`, `pof` when the
+/// total length is not Base64-aligned) or unprefixed Base64 PSBT magic
+/// (`psbt\xff`).
 pub(crate) fn prefixed_or_pof_variant(encoded: &str) -> Option<PrefixedVariant> {
-  if encoded.starts_with(SIMPLE_SIGNATURE_PREFIX) {
-    Some(PrefixedVariant::Simple)
-  } else if encoded.starts_with(FULL_SIGNATURE_PREFIX) {
-    Some(PrefixedVariant::Full)
-  } else if encoded.starts_with(POF_SIGNATURE_PREFIX) || has_base64_psbt_magic(encoded) {
-    Some(PrefixedVariant::ProofOfFunds)
-  } else {
-    None
+  if let Some((variant, _)) = split_variant_prefix(encoded) {
+    return Some(variant);
   }
+
+  has_base64_psbt_magic(encoded).then_some(PrefixedVariant::ProofOfFunds)
 }
 
 /// Classifies decoded bytes from an unprefixed, non-PSBT signature payload.
@@ -355,14 +627,13 @@ pub(crate) fn classify_unprefixed(bytes: &[u8]) -> UnprefixedVariant {
   UnprefixedVariant::Simple
 }
 
-/// Shared auto-detection path for [`verify`], [`verify_detailed`]
-/// (`compat = false`), and [`crate::compat::verify`] /
-/// [`crate::compat::verify_detailed`] (`compat = true`).
-pub(crate) fn verify_auto(
+/// Shared auto-detection path for [`Verifier`], [`verify`], [`verify_detailed`],
+/// [`crate::compat::verify`], and [`crate::compat::verify_detailed`].
+fn verify_auto(
+  policy: Verifier,
   address: &Address,
   message: impl AsRef<[u8]>,
   signature: &str,
-  compat: bool,
   collect_utxos: bool,
 ) -> VerifyReport<crate::compat::DetectedVariant> {
   use crate::compat::DetectedVariant;
@@ -373,19 +644,44 @@ pub(crate) fn verify_auto(
     claimed_utxos: Vec::new(),
   };
 
+  let not_allowed = |variant: Variant| {
+    report(
+      DetectedVariant::Standard(variant),
+      Verification::Invalid(Error::VariantNotAllowed { variant }),
+    )
+  };
+
   if let Some(variant) = prefixed_or_pof_variant(signature) {
     return match variant {
-      PrefixedVariant::Simple => report(
-        DetectedVariant::Standard(Variant::Simple),
-        verify_simple(address, message, signature),
-      ),
-      PrefixedVariant::Full => report(
-        DetectedVariant::Standard(Variant::Full),
-        verify_full(address, message, signature),
-      ),
+      PrefixedVariant::Simple => {
+        if !policy.allow_simple {
+          return not_allowed(Variant::Simple);
+        }
+        report(
+          DetectedVariant::Standard(Variant::Simple),
+          verify_simple_inner(address, message, signature, policy.allow_interpreter),
+        )
+      }
+      PrefixedVariant::Full => {
+        if !policy.allow_full {
+          return not_allowed(Variant::Full);
+        }
+        report(
+          DetectedVariant::Standard(Variant::Full),
+          verify_full_inner(address, message, signature, policy.allow_interpreter),
+        )
+      }
       PrefixedVariant::ProofOfFunds => {
-        let (verification, claimed_utxos) =
-          verify_pof_inner(address, message, signature, collect_utxos);
+        if !policy.allow_proof_of_funds {
+          return not_allowed(Variant::ProofOfFunds);
+        }
+        let (verification, claimed_utxos) = verify_pof_inner(
+          address,
+          message,
+          signature,
+          collect_utxos,
+          policy.allow_interpreter,
+        );
         VerifyReport {
           variant: DetectedVariant::Standard(Variant::ProofOfFunds),
           verification,
@@ -393,6 +689,21 @@ pub(crate) fn verify_auto(
         }
       }
     };
+  }
+
+  if !policy.allow_simple && !policy.allow_full {
+    if !policy.allow_legacy {
+      return not_allowed(Variant::Simple);
+    }
+    if signature.len() > MAX_LEGACY_ENCODED_SIZE {
+      return report(
+        DetectedVariant::Standard(Variant::Legacy),
+        Verification::Invalid(Error::EncodedSignatureTooLong {
+          length: signature.len(),
+          max: MAX_LEGACY_ENCODED_SIZE,
+        }),
+      );
+    }
   }
 
   if signature.len() > MAX_ENCODED_SIZE {
@@ -424,7 +735,10 @@ pub(crate) fn verify_auto(
 
   match classify_unprefixed(&bytes) {
     UnprefixedVariant::Legacy => {
-      if compat {
+      if !policy.allow_legacy {
+        return not_allowed(Variant::Legacy);
+      }
+      if policy.allow_bip137_segwit {
         let detected = match bytes[0] {
           35..=38 => DetectedVariant::Bip137P2shP2wpkh,
           39..=42 => DetectedVariant::Bip137P2wpkh,
@@ -442,19 +756,28 @@ pub(crate) fn verify_auto(
       }
     }
     UnprefixedVariant::Full => {
-      let verdict = match decode_tx_bytes(address, &bytes, signature) {
-        Ok(Some(to_sign)) => verify_transaction(address, message, &to_sign),
-        Ok(None) => Verification::Inconclusive,
+      if !policy.allow_full {
+        return not_allowed(Variant::Full);
+      }
+      let verdict = match decode_tx_bytes(&bytes, signature) {
+        Ok(to_sign) => {
+          verify_transaction_inner(address, message, &to_sign, policy.allow_interpreter)
+        }
         Err(error) => Verification::Invalid(error),
       };
       report(DetectedVariant::Standard(Variant::Full), verdict)
     }
     UnprefixedVariant::Simple => {
-      if compat && address.script_pubkey().is_p2sh() {
-        return report(
-          DetectedVariant::P2shSimple,
-          crate::compat::verify_p2sh_simple_bytes(address, message, &bytes),
-        );
+      if !policy.allow_simple {
+        return not_allowed(Variant::Simple);
+      }
+
+      if policy.allow_p2sh_simple && address.script_pubkey().is_p2sh() {
+        if let Some(verdict) =
+          crate::compat::try_verify_p2sh_simple_bytes(address, message.as_ref(), &bytes)
+        {
+          return report(DetectedVariant::P2shSimple, verdict);
+        }
       }
 
       if let Err(error) = require_simple_format(address) {
@@ -464,9 +787,8 @@ pub(crate) fn verify_auto(
         );
       }
 
-      let verdict = match decode_witness_bytes(address, &bytes) {
-        Ok(Some(witness)) => verify_witness(address, message, &witness),
-        Ok(None) => Verification::Inconclusive,
+      let verdict = match witness_from_bytes(&bytes) {
+        Ok(witness) => verify_witness_owned(address, message, witness, policy.allow_interpreter),
         Err(error) => Verification::Invalid(error),
       };
       report(DetectedVariant::Standard(Variant::Simple), verdict)
@@ -488,16 +810,22 @@ pub fn verify_witness(
     return Verification::Invalid(error);
   }
 
-  let to_spend = create_to_spend(address, &message);
-  let to_sign = create_to_sign_tx(
-    &to_spend,
-    ScriptBuf::new(),
-    signature.clone(),
-    LockParams::default(),
-  )
-  .expect("to_spend from create_to_spend is valid");
+  verify_witness_owned(address, message, signature.clone(), true)
+}
 
-  verify_transaction_with_to_spend(&to_spend, &to_sign)
+fn verify_witness_owned(
+  address: &Address,
+  message: impl AsRef<[u8]>,
+  witness: Witness,
+  allow_interpreter: bool,
+) -> Verification {
+  debug_assert!(require_simple_format(address).is_ok());
+
+  let to_spend = create_to_spend(address, &message);
+  let to_sign = create_to_sign_tx(&to_spend, ScriptBuf::new(), witness, LockParams::default())
+    .expect("to_spend from create_to_spend is valid");
+
+  verify_transaction_with_to_spend_inner(&to_spend, &to_sign, allow_interpreter)
 }
 
 /// Verifies a decoded BIP-322 full `to_sign` [`Transaction`].
@@ -507,19 +835,42 @@ pub fn verify_witness(
 /// one input", but additional inputs' prevouts cannot be resolved outside a
 /// PSBT — proving further inputs is what [`verify_psbt`] is for — so a
 /// multi-input `to_sign` is rejected.
+///
+/// **Timelock warning:** A `Valid` verdict may carry non-zero `time`
+/// (`nLockTime`) or `age` (`nSequence`). Use
+/// [`Verification::is_valid_unconstrained`] or
+/// [`Verification::into_unconstrained_result`] if future timelocks are not
+/// accepted.
 pub fn verify_transaction(
   address: &Address,
   message: impl AsRef<[u8]>,
   to_sign: &Transaction,
 ) -> Verification {
+  verify_transaction_inner(address, message, to_sign, true)
+}
+
+fn verify_transaction_inner(
+  address: &Address,
+  message: impl AsRef<[u8]>,
+  to_sign: &Transaction,
+  allow_interpreter: bool,
+) -> Verification {
   let to_spend = create_to_spend(address, &message);
-  verify_transaction_with_to_spend(&to_spend, to_sign)
+  verify_transaction_with_to_spend_inner(&to_spend, to_sign, allow_interpreter)
 }
 
 /// Verifies `to_sign` against a pre-built `to_spend` challenge transaction.
 pub(crate) fn verify_transaction_with_to_spend(
   to_spend: &Transaction,
   to_sign: &Transaction,
+) -> Verification {
+  verify_transaction_with_to_spend_inner(to_spend, to_sign, true)
+}
+
+fn verify_transaction_with_to_spend_inner(
+  to_spend: &Transaction,
+  to_sign: &Transaction,
+  allow_interpreter: bool,
 ) -> Verification {
   if !check_to_sign(to_spend, to_sign) {
     return Verification::Invalid(Error::ToSignInvalid);
@@ -528,7 +879,7 @@ pub(crate) fn verify_transaction_with_to_spend(
   // The challenge output carries no value, so `to_spend`'s only output is
   // exactly the previous output `to_sign` spends.
   match parse_spends(to_sign, &to_spend.output) {
-    Ok(spends) => verify_spends(to_sign, &spends),
+    Ok(spends) => verify_spends(to_sign, &spends, allow_interpreter),
     Err(error) => Verification::Invalid(error),
   }
 }
@@ -553,8 +904,15 @@ fn check_to_sign(to_spend: &Transaction, to_sign: &Transaction) -> bool {
 /// rejected. The challenge input is always verified against the challenge
 /// output itself; its UTXO data only has to agree with it.
 ///
-/// A proof with more than [`MAX_PROOF_INPUTS`] inputs is
-/// [`Verification::Inconclusive`], before any other check.
+/// A proof exceeding local resource budgets (more than [`MAX_PROOF_INPUTS`]
+/// inputs, excessive witness items, or excessive uncached sighash work) is
+/// [`Verification::Inconclusive`].
+///
+/// **Timelock warning:** A `Valid` verdict may carry non-zero `time`
+/// (`nLockTime`) or `age` (`nSequence`). Use
+/// [`Verification::is_valid_unconstrained`] or
+/// [`Verification::into_unconstrained_result`] if future timelocks are not
+/// accepted.
 ///
 /// Note that the UTXO data is supplied by the prover: verification only
 /// checks that it is internally consistent and signed for. Callers must
@@ -562,7 +920,7 @@ fn check_to_sign(to_spend: &Transaction, to_sign: &Transaction) -> bool {
 /// script and value. See [`verify_psbt_with_utxos`] to obtain the resolved
 /// [`ClaimedUtxo`]s alongside the verdict in a single pass.
 pub fn verify_psbt(address: &Address, message: impl AsRef<[u8]>, psbt: &Psbt) -> Verification {
-  verify_psbt_inner(address, message, psbt, false).0
+  verify_psbt_inner(address, message, psbt, false, true).0
 }
 
 /// Verifies a decoded BIP-322 proof-of-funds finalized [`Psbt`] and returns the
@@ -579,7 +937,7 @@ pub fn verify_psbt_with_utxos(
   message: impl AsRef<[u8]>,
   psbt: &Psbt,
 ) -> (Verification, Vec<ClaimedUtxo>) {
-  verify_psbt_inner(address, message, psbt, true)
+  verify_psbt_inner(address, message, psbt, true, true)
 }
 
 fn verify_psbt_inner(
@@ -587,20 +945,33 @@ fn verify_psbt_inner(
   message: impl AsRef<[u8]>,
   psbt: &Psbt,
   collect_utxos: bool,
+  allow_interpreter: bool,
 ) -> (Verification, Vec<ClaimedUtxo>) {
+  // Structural cardinality checks precede local resource limits so both typed
+  // and encoded paths return Invalid on `inputs < 2` or `outputs != 1`.
+  if psbt.unsigned_tx.input.len() < 2 || psbt.unsigned_tx.output.len() != 1 {
+    return (Verification::Invalid(Error::ToSignInvalid), Vec::new());
+  }
+
   // Legacy and third-party interpreter sighashes can require quadratic work.
   // Bound verification effort and report larger proofs as unverifiable rather
-  // than returning a required-rule failure. This runs first, as it does for
-  // an encoded proof before decoding, so both get the same verdict.
-  if psbt.unsigned_tx.input.len() > MAX_PROOF_INPUTS {
+  // than returning a required-rule failure. These checks match `decode_pof`,
+  // so typed and encoded verifiers return the same verdict.
+  if psbt.unsigned_tx.input.len() > MAX_PROOF_INPUTS
+    || psbt_total_witness_items(psbt) > MAX_PSBT_WITNESS_ITEMS
+  {
     return (Verification::Inconclusive, Vec::new());
   }
 
   // The message is already a validator input and is bound by to_spend's
   // scriptSig; the PSBT field exists for the signing flow. Official BIP-322
   // proof-of-funds vectors omit it, so it is optional here — but when
-  // present it must be UTF-8 and match the message.
-  if let Some(val) = psbt.unknown.get(&signed_message_key()) {
+  // present it must have empty key data (BIP-174), be UTF-8, and match.
+  let signed_message = match signed_message_field(psbt) {
+    Ok(field) => field,
+    Err(error) => return (Verification::Invalid(error), Vec::new()),
+  };
+  if let Some(val) = signed_message {
     if std::str::from_utf8(val).is_err() {
       return (Verification::Invalid(Error::MessageNotUtf8), Vec::new());
     }
@@ -617,14 +988,14 @@ fn verify_psbt_inner(
 
   let unsigned_tx = &psbt.unsigned_tx;
 
-  if unsigned_tx.input.len() < 2 || unsigned_tx.input[0].previous_output != to_spend_outpoint {
+  if unsigned_tx.input[0].previous_output != to_spend_outpoint {
     return (Verification::Invalid(Error::ToSignInvalid), Vec::new());
   }
   if let Err(error) = validate_psbt_structure(psbt) {
     return (Verification::Invalid(error), Vec::new());
   }
 
-  if !is_bip322_output(&unsigned_tx.output) || unsigned_tx.weight() > bitcoin::Weight::MAX_BLOCK {
+  if !is_bip322_output(&unsigned_tx.output) {
     return (Verification::Invalid(Error::ToSignInvalid), Vec::new());
   }
 
@@ -679,7 +1050,7 @@ fn verify_psbt_inner(
       return (Verification::Invalid(Error::ToSignInvalid), Vec::new());
     }
 
-    verify_spends(&to_sign, &spends)
+    verify_spends(&to_sign, &spends, allow_interpreter)
   };
 
   let claimed_utxos = if collect_utxos && verdict.is_valid() {
@@ -710,7 +1081,7 @@ fn parse_spends<'a>(to_sign: &'a Transaction, prevouts: &'a [TxOut]) -> Result<V
 
 /// Verifies every input of `to_sign`, the shared tail of the full and
 /// proof-of-funds formats.
-fn verify_spends(to_sign: &Transaction, spends: &[Spend]) -> Verification {
+fn verify_spends(to_sign: &Transaction, spends: &[Spend], allow_interpreter: bool) -> Verification {
   let Some(first) = to_sign.input.first() else {
     return Verification::Invalid(Error::ToSignInvalid);
   };
@@ -723,10 +1094,25 @@ fn verify_spends(to_sign: &Transaction, spends: &[Spend]) -> Verification {
     return Verification::Invalid(Error::CodeSeparator);
   }
 
+  // Bound uncached legacy template sighash work before verifying inputs.
+  // Non-template interpreter budgets are enforced inside `verify_input` after
+  // Taproot commitments and static checks so an over-budget non-template input
+  // can never mask an invalid template signature or uncommitted tapscript.
+  let base_size = to_sign.base_size();
+  if exceeds_legacy_template_budget(base_size, spends) {
+    return Verification::Inconclusive;
+  }
+
   let mut sighash_cache = SighashCache::new(to_sign);
+  let mut interpreter_budget = InterpreterBudget::new(allow_interpreter);
   let mut inconclusive = false;
   for spend in spends {
-    match verify_input(spend, &mut sighash_cache) {
+    match verify_input(
+      spend,
+      &mut sighash_cache,
+      base_size,
+      &mut interpreter_budget,
+    ) {
       Ok(InputVerification::Valid) => {}
       Ok(InputVerification::Inconclusive) => inconclusive = true,
       Err(error) => return Verification::Invalid(error),
@@ -744,10 +1130,78 @@ fn verify_spends(to_sign: &Transaction, spends: &[Spend]) -> Verification {
   }
 }
 
+/// Counts total witness stack items across all `final_script_witness` and
+/// `non_witness_utxo` fields in a PSBT, matching `preflight::psbt_scan`.
+fn psbt_total_witness_items(psbt: &Psbt) -> usize {
+  let mut total: usize = 0;
+  for input in &psbt.inputs {
+    if let Some(witness) = &input.final_script_witness {
+      total = total.saturating_add(witness.len());
+    }
+    if let Some(tx) = &input.non_witness_utxo {
+      for txin in &tx.input {
+        total = total.saturating_add(txin.witness.len());
+      }
+    }
+  }
+  total
+}
+
+/// Returns `true` when dedicated legacy template spends (`P2pkh` and `P2sh`
+/// multisig) exceed the local uncached legacy sighash byte budget.
+fn exceeds_legacy_template_budget(base_size: usize, spends: &[Spend]) -> bool {
+  let mut legacy_bytes: usize = 0;
+  for spend in spends {
+    let legacy_ops = spend.legacy_template_sighashes();
+    legacy_bytes = legacy_bytes.saturating_add(legacy_ops.saturating_mul(base_size));
+    if legacy_bytes > MAX_LEGACY_SIGHASH_BYTES {
+      return true;
+    }
+  }
+  false
+}
+
+/// Running CPU budget for the miniscript fallback interpreter across all
+/// inputs of a transaction.
+pub(crate) struct InterpreterBudget {
+  remaining_sigops: usize,
+  remaining_sighash_bytes: usize,
+}
+
+impl InterpreterBudget {
+  pub(crate) fn new(allow_interpreter: bool) -> Self {
+    if allow_interpreter {
+      Self {
+        remaining_sigops: MAX_INTERPRETER_SIGOPS,
+        remaining_sighash_bytes: MAX_INTERPRETER_SIGHASH_BYTES,
+      }
+    } else {
+      Self {
+        remaining_sigops: 0,
+        remaining_sighash_bytes: 0,
+      }
+    }
+  }
+
+  pub(crate) fn try_consume(&mut self, sigops: usize, base_size: usize) -> bool {
+    let Some(sighash_bytes) = sigops.checked_mul(base_size) else {
+      return false;
+    };
+    if sigops > self.remaining_sigops || sighash_bytes > self.remaining_sighash_bytes {
+      return false;
+    }
+    self.remaining_sigops -= sigops;
+    self.remaining_sighash_bytes -= sighash_bytes;
+    true
+  }
+}
+
 /// Verifies input.
 fn verify_input(
   spend: &Spend,
   sighash_cache: &mut SighashCache<&Transaction>,
+  base_size: usize,
+  interpreter_budget: &mut InterpreterBudget,
 ) -> Result<InputVerification> {
   if spend.has_naked_zero_timelock() {
     return Err(Error::ScriptNotSatisfied);
@@ -772,7 +1226,15 @@ fn verify_input(
       output_key,
       annex,
       path,
-    } => verify_p2tr(spend, *output_key, *annex, path, sighash_cache)?,
+    } => verify_p2tr(
+      spend,
+      *output_key,
+      *annex,
+      path,
+      sighash_cache,
+      base_size,
+      interpreter_budget,
+    )?,
     // Segwit versions reserved for upgrades are an upgradeable rule.
     SpendKind::UnknownWitness => Some(InputVerification::Inconclusive),
     SpendKind::Bare => None,
@@ -780,6 +1242,9 @@ fn verify_input(
 
   match verification {
     Some(verification) => Ok(verification),
-    None => verify_with_interpreter(spend),
+    None if interpreter_budget.try_consume(spend.interpreter_sigops(), base_size) => {
+      verify_with_interpreter(spend)
+    }
+    None => Ok(InputVerification::Inconclusive),
   }
 }
