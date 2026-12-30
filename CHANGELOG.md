@@ -18,13 +18,22 @@ Changelog
 - Harden PSBT role bounds and finalizer interoperability (#94)
 - Harden encoded limits (#92)
 - Return inconclusive from the interpreter fallback (#91)
-- Document network policy for encoded APIs (#90)
+- Document network policy (#90)
 - Add multisig PSBT and proof-of-funds examples (#87)
 - Harden, modularize, and make spec compliant (#89)
 - Add all official test vectors, document edges (#85)
 - Add Verification enum (#84)
 - Verify arbitrary witness scripts and script-path spends (#77)
 - Add PSBT creator, signer and finalizer roles for BIP-322 (#75)
+
+### Changed
+- **Breaking:** `verify_*` return `Verification` instead of `Result`
+- **Breaking:** `verify_*` take encoded strings; use `verify_witness`, `verify_transaction`, `verify_psbt` or `verify_legacy_signature` for decoded types
+- **Breaking:** `sign_*` return `Proof`; call `.to_string()` for the encoded signature
+- **Breaking:** `sign_full` and `sign_pof` no longer take `locks`; use `sign_full_with_options` or `sign_pof_with_options`
+- **Breaking:** Remove the `*_encoded` and `create_message_signature_*` functions
+- **Breaking:** `create_to_spend` returns `Transaction` instead of `Result`
+- **Breaking:** The simple format rejects P2SH addresses; see `compat`
 
 ### Misc
 - Remove sha2 dependency (#98)
